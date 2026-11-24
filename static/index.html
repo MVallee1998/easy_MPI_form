@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Travel expense claim</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect x=%222%22 y=%221%22 width=%2212%22 height=%2214%22 rx=%222%22 fill=%22%232c55c9%22/%3E%3Cpath d=%22M5 5h6M5 8h6M5 11h3%22 stroke=%22white%22 stroke-width=%221.4%22/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Travel expense claim</div>
+  <nav class="steps" id="steps">
+    <button data-step="1" class="active"><span>1</span>Form &amp; signature</button>
+    <button data-step="2"><span>2</span>Receipts</button>
+    <button data-step="3"><span>3</span>Create PDF</button>
+  </nav>
+  <button class="ghost" id="newClaim" title="Clear the trip details and receipts (keeps name, address and signature)">New claim</button>
+</header>
+
+<main>
+  <!-- STEP 1 -->
+  <section class="panel" id="step1">
+    <p class="hint">Type straight into the form. Click the signature line to sign.
+      <b>Place, Date</b> gets today's date automatically. Changes are saved as you type.</p>
+    <div class="sheet-wrap">
+      <div class="sheet" id="sheet">
+        <button class="sigbox" id="sigbox" type="button" title="Sign">
+          <span class="sig-placeholder">✍ Click to sign</span>
+        </button>
+        <img class="sigimg" id="sigimg" alt="" hidden>
+      </div>
+    </div>
+    <div class="nav">
+      <div class="sigsize" id="sigSize" hidden>Signature size
+        <button id="sigSmaller" title="Smaller">−</button><span id="sigPct">100 %</span><button id="sigBigger" title="Bigger">+</button>
+      </div>
+      <span></span>
+      <button class="primary" data-goto="2">Next: receipts →</button>
+    </div>
+  </section>
+
+  <!-- STEP 2 -->
+  <section class="panel" id="step2" hidden>
+    <label class="drop" id="drop" tabindex="0">
+      <input type="file" id="fileInput" accept="application/pdf,image/*,.heic,.heif" multiple hidden>
+      <div class="drop-icon">＋</div>
+      <div><b>Add a receipt</b> — click to choose, drop a file here, or paste a screenshot (Ctrl+V)</div>
+      <div class="muted">PDF tickets, photos of receipts (JPEG, PNG, HEIC…), screenshots</div>
+    </label>
+    <div id="uploading" class="muted" hidden></div>
+    <ol class="receipts" id="receipts"></ol>
+    <p class="muted empty" id="noReceipts">No receipts yet.</p>
+    <div class="nav"><button data-goto="1">← Form</button><button class="primary" data-goto="3">Next: create PDF →</button></div>
+  </section>
+
+  <!-- STEP 3 -->
+  <section class="panel" id="step3" hidden>
+    <div class="card">
+      <ul class="checklist" id="checklist"></ul>
+      <label class="field">Save as
+        <div class="row">
+          <input id="filename" spellcheck="false">
+          <button class="primary" id="buildBtn">Create PDF</button>
+        </div>
+        <span class="muted small" id="outDirHint"></span>
+      </label>
+      <div id="buildMsg"></div>
+    </div>
+    <div id="result" hidden>
+      <div class="result-bar">
+        <div><b id="resPath"></b><div class="muted small" id="resInfo"></div></div>
+        <div class="row">
+          <button id="openFile">Open PDF</button>
+          <button id="openFolder">Show folder</button>
+        </div>
+      </div>
+      <iframe id="preview" title="PDF preview"></iframe>
+    </div>
+    <div class="nav"><button data-goto="2">← Receipts</button><span></span></div>
+  </section>
+</main>
+
+<!-- signature dialog -->
+<dialog id="sigDialog">
+  <form method="dialog" class="dlg">
+    <div class="dlg-head">
+      <div class="tabs">
+        <button type="button" data-tab="draw" class="active">Draw</button>
+        <button type="button" data-tab="upload">Upload image</button>
+      </div>
+      <button type="button" class="ghost" value="cancel" id="sigClose" aria-label="Close">✕</button>
+    </div>
+
+    <div data-pane="draw">
+      <canvas id="pad"></canvas>
+      <div class="row spread">
+        <div class="row">
+          <label class="ink"><input type="radio" name="ink" value="#16227a" checked><i style="background:#16227a"></i>Blue</label>
+          <label class="ink"><input type="radio" name="ink" value="#111111"><i style="background:#111"></i>Black</label>
+        </div>
+        <div class="row">
+          <button type="button" id="padUndo">Undo</button>
+          <button type="button" id="padClear">Clear</button>
+        </div>
+      </div>
+      <p class="muted small">Sign with your Wacom pen (pressure-sensitive), a mouse, or a touchpad.</p>
+    </div>
+
+    <div data-pane="upload" hidden>
+      <label class="drop small-drop" id="sigDrop">
+        <input type="file" id="sigFile" accept="image/*" hidden>
+        <div><b>Choose a PNG / JPEG of your signature</b> or drop it here</div>
+        <div class="muted">A white or paper background is removed automatically.</div>
+      </label>
+      <div class="sig-preview" id="sigPreviewWrap" hidden><img id="sigPreview" alt="signature preview"></div>
+    </div>
+
+    <div class="row spread dlg-foot">
+      <button type="button" class="danger ghost" id="sigDelete">Remove saved signature</button>
+      <button type="button" class="primary" id="sigSave">Use this signature</button>
+    </div>
+    <div id="sigMsg" class="small"></div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

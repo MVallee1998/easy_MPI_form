@@ -1,0 +1,4 @@
+pymupdf>=1.25
+pillow>=10
+pillow-heif>=0.18
+flask>=3.0
