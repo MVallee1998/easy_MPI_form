@@ -19,16 +19,23 @@ Turns an MPI travel-expense claim into **one PDF**: the filled and signed
 3. **Create PDF**: the form is flattened (no editable fields left), signed, and
    followed by the receipts. Each part gets a bookmark. The PDF is saved to `output/`.
 
+**History** lists every claim (destination, purpose, travel dates, receipts, when
+its PDF was made, and whether it changed since). **Edit** reopens a claim with its
+form and receipts; creating its PDF again replaces the old PDF. **New claim** starts
+an empty claim (keeping your profile and signature); the previous one stays in History.
+
+PDFs made before the history existed can be added back, form values and receipts
+included: `./run.sh --import output/*.pdf` (PDFs already in the history are skipped).
+
 Everything stays on this machine. The server only listens on 127.0.0.1.
 
 | Path | What |
 |---|---|
 | `data/signature.png` | your saved signature (delete it from the signature dialog) |
 | `data/profile.json` | name, address, department, cost center and place, prefilled on new claims |
-| `data/current/` | the claim in progress (draft values and uploaded receipts) |
+| `data/claims/<id>/` | one folder per claim: form values, receipts, where its PDF was saved |
+| `data/active_claim.txt` | the claim the app opens with |
 | `output/` | generated PDFs |
-
-**New claim** clears the trip details and receipts, and keeps your profile and signature.
 
 Options: `./run.sh --template other_form.pdf --port 9000 --no-browser`.
 The form-specific constants (signature position, date format, No/Yes checkbox

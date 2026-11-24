@@ -55,6 +55,7 @@ button.danger { color: var(--danger); }
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 700; letter-spacing: -.01em; }
+.claim-label { font-weight: 400; color: var(--muted); }
 .steps { display: flex; gap: 4px; flex: 1; justify-content: center; flex-wrap: wrap; }
 .steps button { white-space: nowrap; border: none; background: transparent; color: var(--muted); display: flex; align-items: center; gap: 8px; }
 .steps button span {
@@ -217,6 +218,26 @@ dialog::backdrop { background: rgba(20,24,40,.45); }
 .sig-preview img { max-height: 180px; max-width: 100%; }
 .dlg-foot { margin-top: 4px; }
 #sigMsg.error { color: var(--danger); }
+
+/* ---------- history dialog ---------- */
+#histDialog { width: min(760px, calc(100vw - 32px)); }
+.hist-hint { margin: 0; }
+.claims { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; max-height: 65vh; overflow-y: auto; }
+.claim {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card);
+}
+.claim.active { border-color: var(--accent); background: var(--accent-soft); }
+.claim .meta { min-width: 0; display: grid; gap: 2px; }
+.claim .purpose { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.claim .purpose:empty { display: none; }
+.claim .tools { display: flex; gap: 4px; flex-shrink: 0; }
+.claim .tools button { padding: 6px 11px; }
+.badge {
+  margin-left: 8px; padding: 1px 8px; border-radius: 99px;
+  background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; vertical-align: 1px;
+}
+@media (max-width: 560px) { .claim { flex-wrap: wrap; } .claim .tools { margin-left: auto; } }
 
 /* ---------- toast ---------- */
 .toast {

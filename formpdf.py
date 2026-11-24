@@ -6,6 +6,7 @@ import datetime as dt
 import html
 import io
 import math
+import re
 from pathlib import Path
 
 import pymupdf
@@ -409,3 +410,58 @@ def build(template: Path, values: dict, signature_png: bytes | None, attachments
     doc.close()
     tmp.replace(out_path)
     return {"path": str(out_path), "pages": pages, "bytes": out_path.stat().st_size, "date": values[PLACE_DATE_FIELD]}
+
+
+# --------------------------------------------------------------------------- read back
+
+
+def read_back(pdf: Path, template: Path) -> tuple[dict, list[dict]]:
+    """Recover the form values and the receipts from a PDF that build() made.
+
+    Field text is what the filled fields drew (Helvetica; the form's own labels are Roboto), a box
+    counts as ticked when its inside is dark, and the receipts are split at the bookmarks.
+    Returns (values, [{"name", "data": PDF bytes, "pages"}]).
+    """
+    with pymupdf.open(pdf) as doc:
+        if doc.metadata.get("creator") != "easy_MPI_form":
+            raise ValueError("not a PDF made by easy_MPI_form")
+        page = doc[FORM_PAGE]
+        drawn = []  # (rect, text) of each line the fields drew
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                spans = [s for s in line["spans"] if s["font"].startswith("Helvetica")]
+                text = "".join(s["text"] for s in spans).strip()
+                if text:
+                    r = pymupdf.Rect(spans[0]["bbox"])
+                    for s in spans[1:]:
+                        r |= s["bbox"]
+                    drawn.append((r, text))
+
+        values = {}
+        with pymupdf.open(template) as tpl:
+            for w in tpl[FORM_PAGE].widgets():
+                box = w.rect
+                if w.field_type == _CHECK:
+                    pix = page.get_pixmap(clip=box + (1.5, 1.5, -1.5, -1.5), matrix=pymupdf.Matrix(4, 4),
+                                          colorspace=pymupdf.csGRAY)
+                    values[w.field_name] = sum(v < 128 for v in pix.samples) > 0.1 * pix.width * pix.height
+                elif w.field_type in (_TEXT, _COMBO):
+                    inside = sorted((r for r in drawn if (r[0].tl + r[0].br) / 2 in box), key=lambda r: (r[0].y0, r[0].x0))
+                    text = ("\n" if w.field_flags & _MULTILINE else " ").join(t for _, t in inside)
+                    if w.field_type == _COMBO:
+                        choices = list(w.choice_values or [])
+                        text = text if text in choices else (choices or [""])[0]
+                    values[w.field_name] = text
+
+        starts = [(title, start) for level, title, start, *_ in doc.get_toc() if level == 1 and start > 1]
+        if not starts and doc.page_count > 1:
+            starts = [("Receipts", 2)]
+        receipts = []
+        for i, (title, start) in enumerate(starts):
+            end = starts[i + 1][1] - 1 if i + 1 < len(starts) else doc.page_count
+            with pymupdf.open() as part:
+                part.insert_pdf(doc, from_page=start - 1, to_page=end - 1)
+                label = re.sub(r"^\d+\.\s*", "", title).strip().replace("/", "-") or f"Receipt {i + 1}"
+                receipts.append({"name": f"{label}.pdf", "data": part.tobytes(garbage=3, deflate=True),
+                                 "pages": part.page_count})
+    return values, receipts

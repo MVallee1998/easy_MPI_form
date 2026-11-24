@@ -9,13 +9,16 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">Travel expense claim</div>
+  <div class="brand">Travel expense claim <span class="claim-label" id="claimLabel"></span></div>
   <nav class="steps" id="steps">
     <button data-step="1" class="active"><span>1</span>Form &amp; signature</button>
     <button data-step="2"><span>2</span>Receipts</button>
     <button data-step="3"><span>3</span>Create PDF</button>
   </nav>
-  <button class="ghost" id="newClaim" title="Clear the trip details and receipts (keeps name, address and signature)">New claim</button>
+  <div class="row">
+    <button class="ghost" id="historyBtn" title="Your earlier claims: open one to change it">History</button>
+    <button class="ghost" id="newClaim" title="Start an empty claim (keeps name, address and signature). The current claim stays in History.">New claim</button>
+  </div>
 </header>
 
 <main>
@@ -122,6 +125,19 @@
     </div>
     <div id="sigMsg" class="small"></div>
   </form>
+</dialog>
+
+<!-- history dialog -->
+<dialog id="histDialog">
+  <div class="dlg">
+    <div class="dlg-head">
+      <b>Your claims</b>
+      <button type="button" class="ghost" id="histClose" aria-label="Close">✕</button>
+    </div>
+    <p class="muted small hist-hint">Every claim is kept here. Click <b>Edit</b> to change one; creating its PDF again replaces the old PDF.</p>
+    <ul class="claims" id="claimList"></ul>
+    <p class="muted empty" id="noClaims" hidden>No claims yet. A claim is listed as soon as you fill in trip details or add a receipt.</p>
+  </div>
 </dialog>
 
 <div class="toast" id="toast" hidden></div>

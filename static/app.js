@@ -8,7 +8,7 @@ let S = null;               // server state
 let filenameEdited = false;
 
 async function api(method, url, body, raw = false) {
-  const opts = { method, headers: { ...HDR } };
+  const opts = { method, headers: { ...HDR, ...(S?.claimId ? { "X-Claim": S.claimId } : {}) } };
   if (body instanceof FormData || body instanceof Blob) opts.body = body;
   else if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const r = await fetch(url, opts);
@@ -24,7 +24,15 @@ function toast(msg, isError = false, ms = 3200) {
   t.textContent = msg; t.className = "toast" + (isError ? " error" : ""); t.hidden = false;
   clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
 }
-const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+// debounced fn; .flush() runs a pending call right away (and returns its promise)
+const debounce = (fn, ms) => {
+  let t, pending = null;
+  const run = () => { clearTimeout(t); if (!pending) return; const a = pending; pending = null; return fn(...a); };
+  const d = (...a) => { pending = a; clearTimeout(t); t = setTimeout(run, ms); };
+  d.flush = run;
+  return d;
+};
+const fmtDate = iso => (iso ? `${iso.slice(8, 10)}-${iso.slice(5, 7)}-${iso.slice(0, 4)}` : "");
 
 /* ======================================================================= steps */
 
@@ -91,13 +99,20 @@ function collect() {
   return v;
 }
 
-const saveDraft = debounce(async () => {
+const queueDraft = debounce(async (claimId, values) => {
   try {
-    const r = await api("POST", "/api/draft", { values: collect() });
+    const r = await api("POST", `/api/draft?claim=${claimId}`, { values });
+    if (claimId !== S.claimId) return;
     S.defaultFilename = r.defaultFilename;
     if (!filenameEdited) $("#filename").value = S.defaultFilename;
   } catch (e) { toast("Could not save draft: " + e.message, true); }
 }, 500);
+const saveDraft = () => { showClaimLabel(); queueDraft(S.claimId, collect()); };
+
+function showClaimLabel() {
+  const dest = ($(`#sheet .f[data-name="Reiseziel"]`)?.value || "").trim();
+  $("#claimLabel").textContent = dest ? `· ${dest}` : "· new claim";
+}
 
 $("#sheet").addEventListener("input", saveDraft);
 $("#sheet").addEventListener("change", e => {
@@ -111,16 +126,88 @@ $("#sheet").addEventListener("change", e => {
   saveDraft();
 });
 
+function load(state) {
+  S = state;
+  filenameEdited = false;
+  renderAll();
+  show(1);
+}
+
 $("#newClaim").addEventListener("click", async () => {
-  if (!confirm("Start a new claim?\n\nTrip details, answers and receipts are cleared.\nYour name, address, department, cost center and saved signature are kept.")) return;
   try {
-    S = await api("POST", "/api/reset");
-    filenameEdited = false;
-    renderAll();
-    show(1);
-    toast("New claim started");
+    await queueDraft.flush();
+    load(await api("POST", "/api/claims/new"));
+    toast("New claim started. Earlier claims are under History.");
   } catch (e) { toast(e.message, true); }
 });
+
+/* ======================================================================= history */
+
+const hist = $("#histDialog");
+$("#historyBtn").addEventListener("click", async () => {
+  try {
+    await queueDraft.flush();
+    await renderClaims();
+    hist.showModal();
+  } catch (e) { toast(e.message, true); }
+});
+$("#histClose").addEventListener("click", () => hist.close());
+
+async function renderClaims() {
+  const { claims } = await api("GET", "/api/claims");
+  const list = $("#claimList");
+  list.innerHTML = "";
+  $("#noClaims").hidden = claims.length > 0;
+  for (const c of claims) {
+    const li = document.createElement("li");
+    li.className = "claim" + (c.active ? " active" : "");
+    li.innerHTML = `
+      <div class="meta">
+        <div class="title"><b></b>${c.active ? '<span class="badge">open now</span>' : ""}</div>
+        <div class="purpose muted small"></div>
+        <div class="facts muted small"></div>
+      </div>
+      <div class="tools">
+        ${c.active ? "" : '<button class="primary" data-act="open">Edit</button>'}
+        ${c.pdf ? '<button data-act="pdf" title="Open its PDF">PDF</button>' : ""}
+        <button class="danger" data-act="del" title="Delete this claim">✕</button>
+      </div>`;
+    $(".title b", li).textContent = c.destination || "(no destination)";
+    $(".purpose", li).textContent = c.purpose;
+    const facts = [];
+    if (c.dates) facts.push(`Trip ${c.dates}`);
+    facts.push(`${c.receipts} receipt${c.receipts === 1 ? "" : "s"}`);
+    facts.push(c.pdf
+      ? `PDF created ${fmtDate(c.pdf.built)}${c.pdf.changedSince ? ", changed since" : ""}`
+      : `draft, last edited ${fmtDate(c.edited)}`);
+    $(".facts", li).textContent = facts.join(" · ");
+    li.addEventListener("click", e => {
+      const act = e.target.closest("button")?.dataset.act;
+      if (act) claimAction(act, c);
+    });
+    list.append(li);
+  }
+}
+
+async function claimAction(act, c) {
+  const name = c.destination || "(no destination)";
+  try {
+    if (act === "open") {
+      load(await api("POST", `/api/claims/${c.id}/open`));
+      hist.close();
+      toast(`Editing: ${name}`);
+    } else if (act === "pdf") {
+      await api("POST", `/api/open?claim=${c.id}`, { what: "file" });
+    } else if (act === "del") {
+      const keep = c.pdf ? `\nThe PDF ${c.pdf.name} in the output folder is kept.` : "";
+      if (!confirm(`Delete the claim “${name}”?\n\nIts form values and receipts are removed from History.${keep}`)) return;
+      await api("DELETE", `/api/claims/${c.id}`);
+      if (c.active) load(await api("GET", "/api/state"));
+      await renderClaims();
+      toast(`Deleted: ${name}`);
+    }
+  } catch (e) { toast(e.message, true); }
+}
 
 /* ======================================================================= signature */
 
@@ -304,13 +391,13 @@ function wireDrop(zone, onFiles) {
 }
 
 async function uploadFiles(files) {
-  const status = $("#uploading");
+  const status = $("#uploading"), claimId = S.claimId;
   for (const f of files) {
     status.hidden = false; status.textContent = `Adding ${f.name}…`;
     const fd = new FormData(); fd.append("file", f, f.name);
     try {
-      S.attachments.push(await api("POST", "/api/attachments", fd));
-      renderReceipts();
+      const a = await api("POST", `/api/attachments?claim=${claimId}`, fd);
+      if (claimId === S.claimId) { S.attachments.push(a); renderReceipts(); }
     } catch (e) { toast(`${f.name}: ${e.message}`, true, 6000); }
   }
   status.hidden = true;
@@ -349,12 +436,13 @@ function renderReceipts() {
         <button title="Rotate 90° clockwise" data-act="rot">⟳</button>
         <button title="Remove" data-act="del" class="danger">✕</button>
       </div>`;
-    $(".thumb", li).src = `/api/attachments/${a.id}/thumb?r=${a.rotation}`;
+    $(".thumb", li).src = `/api/attachments/${a.id}/thumb?claim=${S.claimId}&r=${a.rotation}`;
     $(".fname", li).textContent = `${a.name}${a.kind === "pdf" ? ` · PDF, ${a.pages} page${a.pages > 1 ? "s" : ""}` : " · image"}`;
     const cap = $(".caption", li);
     cap.value = a.caption || "";
+    const claimId = S.claimId;
     const saveCap = debounce(async text => {
-      try { await api("PATCH", `/api/attachments/${a.id}`, { caption: text }); }
+      try { await api("PATCH", `/api/attachments/${a.id}?claim=${claimId}`, { caption: text }); }
       catch (e) { toast(e.message, true); }
     }, 400);
     cap.addEventListener("input", () => { a.caption = cap.value; saveCap(cap.value); });
@@ -411,16 +499,25 @@ $("#buildBtn").addEventListener("click", async () => {
   try {
     const r = await api("POST", "/api/build", { values: collect(), filename: $("#filename").value });
     msg.textContent = "";
-    $("#resPath").textContent = r.path;
-    $("#resInfo").textContent = `${r.pages} page${r.pages > 1 ? "s" : ""} · ${(r.bytes / 1024 / 1024).toFixed(r.bytes > 1e6 ? 1 : 2)} MB · dated “${r.date}”`;
-    $("#preview").src = `/api/output.pdf?t=${Date.now()}`;
-    $("#result").hidden = false;
-    $('#steps button[data-step="3"]').classList.add("done");
+    S.lastBuild = r;
+    showResult(r);
     toast("PDF created");
   } catch (e) {
     msg.className = "error"; msg.textContent = e.message;
   } finally { btn.disabled = false; }
 });
+function showResult(r) {
+  const info = [];
+  if (r.pages) info.push(`${r.pages} page${r.pages > 1 ? "s" : ""}`);
+  if (r.bytes) info.push(`${(r.bytes / 1024 / 1024).toFixed(r.bytes > 1e6 ? 1 : 2)} MB`);
+  if (r.date) info.push(`dated “${r.date}”`);
+  $("#resPath").textContent = r.path;
+  $("#resInfo").textContent = info.join(" · ");
+  $("#preview").src = `/api/output.pdf?claim=${S.claimId}&t=${Date.now()}`;
+  $("#result").hidden = false;
+  $('#steps button[data-step="3"]').classList.add("done");
+}
+
 $("#openFile").addEventListener("click", () => api("POST", "/api/open", { what: "file" }).catch(e => toast(e.message, true)));
 $("#openFolder").addEventListener("click", () => api("POST", "/api/open", { what: "folder" }).catch(e => toast(e.message, true)));
 
@@ -432,7 +529,10 @@ function renderAll() {
   $("#filename").value = S.defaultFilename;
   $("#outDirHint").textContent = `A plain file name is saved in ${S.outputDir}/ — or type a full path.`;
   $("#result").hidden = true;
+  $("#buildMsg").textContent = "";
   $('#steps button[data-step="3"]').classList.remove("done");
+  if (S.lastBuild) showResult(S.lastBuild);
+  showClaimLabel();
 }
 
 (async () => {

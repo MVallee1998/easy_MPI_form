@@ -2,6 +2,7 @@
 """Travel-expense claim builder: fill + sign the MPI form, add receipts, get one PDF.
 
 Run:  ./run.sh            (or: .venv/bin/python app.py [--template FORM.pdf] [--port 8765])
+      ./run.sh --import output/*.pdf   (add PDFs made by this app to the history)
 """
 
 from __future__ import annotations
@@ -25,16 +26,15 @@ from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 import formpdf as F
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"  # profile + saved signature (kept between claims)
-WORK = DATA / "current"  # the claim in progress (draft values + uploaded receipts)
-UPLOADS = WORK / "receipts"
+DATA = ROOT / "data"  # profile + saved signature (kept between claims) + every claim
+CLAIMS = DATA / "claims"  # one folder per claim, see Claim
+ACTIVE = DATA / "active_claim.txt"  # id of the claim the app shows
+LEGACY_WORK = DATA / "current"  # where earlier versions kept their single claim
 OUTPUT = ROOT / "output"
 PROFILE = DATA / "profile.json"
 SIGNATURE = DATA / "signature.png"
-DRAFT = WORK / "draft.json"
-MANIFEST = WORK / "manifest.json"
-LAST_OUTPUT = WORK / "last_output.txt"
 CLIENT_HEADER = ("X-Requested-With", "easy-mpi-form")
+CLAIM_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
@@ -66,25 +66,122 @@ def form() -> dict:
     return _form_cache
 
 
-def manifest() -> list[dict]:
-    return _read_json(MANIFEST, [])
+# --------------------------------------------------------------------------- claims
 
 
-def save_manifest(items: list[dict]) -> None:
-    _write_json(MANIFEST, items)
+class Claim:
+    """One claim = one folder: draft.json (form values), manifest.json + receipts/ (the receipts in
+    order), build.json (where its PDF was last written). Claims are edited in place."""
+
+    def __init__(self, cid: str):
+        self.id = cid
+        self.dir = CLAIMS / cid
+        self.draft = self.dir / "draft.json"
+        self.manifest = self.dir / "manifest.json"
+        self.receipts = self.dir / "receipts"
+        self.build = self.dir / "build.json"
+
+    @staticmethod
+    def new(created: dt.datetime | None = None) -> "Claim":
+        return Claim(f"{created or dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}")
+
+    def values(self) -> dict | None:
+        return _read_json(self.draft, None)
+
+    def items(self) -> list[dict]:
+        return _read_json(self.manifest, [])
+
+    def save_items(self, items: list[dict]) -> None:
+        _write_json(self.manifest, items)
+
+    def last_build(self) -> dict | None:
+        b = _read_json(self.build, None)
+        return b if b and Path(b.get("path", "")).exists() else None
+
+    def has_content(self) -> bool:
+        """Anything beyond what a new claim starts with (profile fields, place and date)?"""
+        if self.items() or self.build.exists():
+            return True
+        blank = F.blank_values(form())
+        skip = {*F.PERSONAL_FIELDS, F.PLACE_DATE_FIELD}
+        return any(v != blank.get(k) for k, v in (self.values() or {}).items() if k not in skip)
 
 
-def find(att_id: str) -> dict:
-    for item in manifest():
+def all_claims() -> list[Claim]:
+    if not CLAIMS.is_dir():
+        return []
+    return sorted((Claim(p.name) for p in CLAIMS.iterdir() if p.is_dir() and CLAIM_ID.fullmatch(p.name)),
+                  key=lambda c: c.id, reverse=True)  # newest first
+
+
+def set_active(claim: Claim) -> None:
+    ACTIVE.parent.mkdir(parents=True, exist_ok=True)
+    ACTIVE.write_text(claim.id, encoding="utf-8")
+
+
+def active() -> Claim:
+    try:
+        cid = ACTIVE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        cid = ""
+    if not CLAIM_ID.fullmatch(cid):
+        claim = Claim.new()
+        set_active(claim)
+        return claim
+    return Claim(cid)
+
+
+def current() -> Claim:
+    """The claim a request is about: the one named in it (the page sends the claim it shows, so a
+    late autosave can't land in another claim), else the active one."""
+    cid = request.args.get("claim") or request.headers.get("X-Claim") or ""
+    return Claim(cid) if CLAIM_ID.fullmatch(cid) else active()
+
+
+def existing(cid: str) -> Claim:
+    if not CLAIM_ID.fullmatch(cid) or not (CLAIMS / cid).is_dir():
+        abort(404)
+    return Claim(cid)
+
+
+def switch_to(target: Claim) -> None:
+    """Show another claim; the one we leave is dropped only if nothing was entered in it."""
+    old = active()
+    if old.id != target.id and not old.has_content():
+        shutil.rmtree(old.dir, ignore_errors=True)
+    set_active(target)
+
+
+def summary(c: Claim, active_id: str) -> dict:
+    v = c.values() or {}
+    b = c.last_build()
+    dates = [d for i in range(1, 6) if (d := str(v.get(f"{i} - Datum", "")).strip())]
+    stamps = [p.stat().st_mtime for p in (c.draft, c.manifest) if p.exists()]
+    edited = max(stamps, default=c.dir.stat().st_mtime)
+    return {
+        "id": c.id,
+        "active": c.id == active_id,
+        "destination": str(v.get("Reiseziel", "")).strip(),
+        "purpose": str(v.get("Reisezweck", "")).strip(),
+        "dates": " – ".join(dict.fromkeys((dates[0], dates[-1]))) if dates else "",
+        "receipts": len(c.items()),
+        "edited": dt.datetime.fromtimestamp(edited).isoformat(timespec="minutes"),
+        "pdf": b and {"name": Path(b["path"]).name, "built": b.get("built", ""),
+                      "changedSince": edited > c.build.stat().st_mtime},
+    }
+
+
+def find(claim: Claim, att_id: str) -> dict:
+    for item in claim.items():
         if item["id"] == att_id:
             return item
     abort(404)
 
 
-def initial_values() -> dict:
-    """Draft if a claim is in progress; else the template (first run) or a clean form + profile."""
+def initial_values(claim: Claim) -> dict:
+    """The claim's draft if it has one; else the template (first run) or a clean form + profile."""
     fm = form()
-    draft = _read_json(DRAFT, None)
+    draft = claim.values()
     profile = _read_json(PROFILE, None)
     if draft is not None:
         values = {**F.blank_values(fm), **draft}
@@ -97,7 +194,11 @@ def initial_values() -> dict:
     return values
 
 
-def default_filename(values: dict) -> str:
+def default_filename(values: dict, claim: Claim) -> str:
+    b = claim.last_build()
+    if b:  # creating the PDF of an earlier claim again replaces its PDF
+        p = Path(b["path"])
+        return p.name if p.parent == OUTPUT else str(p)
     dest = re.sub(r"[^\w-]+", "_", values.get("Reiseziel", "").strip(), flags=re.UNICODE).strip("_")
     return f"Reisekosten_{dt.date.today().isoformat()}{'_' + dest if dest else ''}.pdf"
 
@@ -137,11 +238,13 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
-@app.get("/api/state")
-def state():
-    values = initial_values()
+def state() -> dict:
+    claim = active()
+    values = initial_values(claim)
     fm = form()
-    return jsonify(
+    return dict(
+        claimId=claim.id,
+        lastBuild=claim.last_build(),
         fields=fm["fields"],
         pageWidthPt=fm["pageWidthPt"],
         pageHeightPt=fm["pageHeightPt"],
@@ -150,11 +253,16 @@ def state():
         placeDateField=F.PLACE_DATE_FIELD,
         values=values,
         **signature_info(),
-        attachments=[public(i) for i in manifest()],
-        defaultFilename=default_filename(values),
+        attachments=[public(i) for i in claim.items()],
+        defaultFilename=default_filename(values, claim),
         outputDir=str(OUTPUT),
         template=TEMPLATE.name,
     )
+
+
+@app.get("/api/state")
+def get_state():
+    return jsonify(state())
 
 
 @app.get("/api/form.png")
@@ -167,16 +275,44 @@ def form_png():
 
 @app.post("/api/draft")
 def save_draft():
+    claim = current()
     values = request.get_json(force=True).get("values", {})
-    _write_json(DRAFT, values)
-    return jsonify(ok=True, defaultFilename=default_filename(values))
+    _write_json(claim.draft, values)
+    return jsonify(ok=True, defaultFilename=default_filename(values, claim))
 
 
-@app.post("/api/reset")
-def reset():
+# --------------------------------------------------------------------------- routes: history
+
+
+@app.post("/api/claims/new")
+def new_claim():
     with _lock:
-        shutil.rmtree(WORK, ignore_errors=True)
-    return state()
+        switch_to(Claim.new())
+    return jsonify(state())
+
+
+@app.get("/api/claims")
+def list_claims():
+    active_id = active().id
+    return jsonify(claims=[summary(c, active_id) for c in all_claims() if c.has_content()])
+
+
+@app.post("/api/claims/<cid>/open")
+def open_claim(cid):
+    claim = existing(cid)
+    with _lock:
+        switch_to(claim)
+    return jsonify(state())
+
+
+@app.delete("/api/claims/<cid>")
+def delete_claim(cid):
+    claim = existing(cid)
+    with _lock:
+        if claim.id == active().id:
+            set_active(Claim.new())
+        shutil.rmtree(claim.dir, ignore_errors=True)
+    return jsonify(ok=True)
 
 
 # --------------------------------------------------------------------------- routes: signature
@@ -248,10 +384,11 @@ def add_attachment():
         kind = F.sniff(data)
     except ValueError as e:
         return jsonify(error=str(e)), 400
+    claim = current()
     att_id = uuid.uuid4().hex[:12]
     name = Path(f.filename or "receipt").name
-    UPLOADS.mkdir(parents=True, exist_ok=True)
-    (UPLOADS / att_id).write_bytes(data)
+    claim.receipts.mkdir(parents=True, exist_ok=True)
+    (claim.receipts / att_id).write_bytes(data)
     item = {
         "id": att_id,
         "name": name,
@@ -261,48 +398,52 @@ def add_attachment():
         "pages": F.pdf_page_count(data) if kind == "pdf" else 1,
     }
     with _lock:
-        save_manifest(manifest() + [item])
+        claim.save_items(claim.items() + [item])
     return jsonify(public(item))
 
 
 @app.patch("/api/attachments/<att_id>")
 def edit_attachment(att_id):
     body = request.get_json(force=True)
+    claim = current()
     with _lock:
-        items = manifest()
+        items = claim.items()
         for item in items:
             if item["id"] == att_id:
                 if "caption" in body:
                     item["caption"] = str(body["caption"])[:200]
                 if "rotation" in body:
                     item["rotation"] = int(body["rotation"]) % 360
-                save_manifest(items)
+                claim.save_items(items)
                 return jsonify(public(item))
     abort(404)
 
 
 @app.delete("/api/attachments/<att_id>")
 def delete_attachment(att_id):
+    claim = current()
     with _lock:
-        save_manifest([i for i in manifest() if i["id"] != att_id])
-        (UPLOADS / att_id).unlink(missing_ok=True)
+        claim.save_items([i for i in claim.items() if i["id"] != att_id])
+        (claim.receipts / att_id).unlink(missing_ok=True)
     return jsonify(ok=True)
 
 
 @app.post("/api/attachments/order")
 def reorder():
     ids = request.get_json(force=True).get("ids", [])
+    claim = current()
     with _lock:
-        by_id = {i["id"]: i for i in manifest()}
+        by_id = {i["id"]: i for i in claim.items()}
         ordered = [by_id.pop(i) for i in ids if i in by_id] + list(by_id.values())
-        save_manifest(ordered)
+        claim.save_items(ordered)
     return jsonify(ok=True)
 
 
 @app.get("/api/attachments/<att_id>/thumb")
 def attachment_thumb(att_id):
-    item = find(att_id)
-    data = (UPLOADS / att_id).read_bytes()
+    claim = current()
+    item = find(claim, att_id)
+    data = (claim.receipts / att_id).read_bytes()
     img = F.thumbnail(data, item["kind"], item["rotation"])
     mime = "image/png" if img[:4] == b"\x89PNG" else "image/jpeg"
     return send_file(io.BytesIO(img), mimetype=mime, max_age=0)
@@ -314,32 +455,30 @@ def attachment_thumb(att_id):
 @app.post("/api/build")
 def build():
     body = request.get_json(force=True)
+    claim = current()
     values = body.get("values", {})
     out = resolve_output(body.get("filename", ""))
-    attachments = [{**i, "data": (UPLOADS / i["id"]).read_bytes()} for i in manifest()]
+    attachments = [{**i, "data": (claim.receipts / i["id"]).read_bytes()} for i in claim.items()]
     signature = SIGNATURE.read_bytes() if SIGNATURE.exists() else None
     try:
         result = F.build(TEMPLATE, values, signature, attachments, out, signature_scale())
     except Exception as e:  # surface the reason in the UI instead of a bare 500
         app.logger.exception("build failed")
         return jsonify(error=f"Building the PDF failed: {e}"), 500
-    _write_json(DRAFT, values)
+    _write_json(claim.draft, values)
     update_profile(
         place=F.place_from(values.get(F.PLACE_DATE_FIELD, "")),
         fields={k: values.get(k, "") for k in F.PERSONAL_FIELDS},
     )
-    LAST_OUTPUT.write_text(result["path"], encoding="utf-8")
+    _write_json(claim.build, {**result, "built": dt.datetime.now().isoformat(timespec="seconds")})  # last
     return jsonify(result)
 
 
 def _last_output() -> Path:
-    try:
-        p = Path(LAST_OUTPUT.read_text(encoding="utf-8").strip())
-    except FileNotFoundError:
+    b = current().last_build()
+    if not b:
         abort(404)
-    if not p.exists():
-        abort(404)
-    return p
+    return Path(b["path"])
 
 
 @app.get("/api/output.pdf")
@@ -357,6 +496,60 @@ def open_output():
     except FileNotFoundError:
         return jsonify(error=f"'{opener}' not found; the file is at {p}"), 500
     return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- legacy data + import
+
+
+def _built_at(path: Path) -> str:
+    return dt.datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+
+
+def migrate_legacy() -> None:
+    """Earlier versions kept one claim in data/current/: make it a claim of the history."""
+    if not LEGACY_WORK.is_dir():
+        return
+    stamp = max((p.stat().st_mtime for p in LEGACY_WORK.rglob("*")), default=LEGACY_WORK.stat().st_mtime)
+    claim = Claim.new(dt.datetime.fromtimestamp(stamp))
+    CLAIMS.mkdir(parents=True, exist_ok=True)
+    LEGACY_WORK.rename(claim.dir)
+    last = claim.dir / "last_output.txt"
+    if last.exists():
+        pdf = Path(last.read_text(encoding="utf-8").strip())
+        if pdf.is_file():
+            _write_json(claim.build, {"path": str(pdf), "bytes": pdf.stat().st_size, "built": _built_at(pdf)})
+        last.unlink()
+    set_active(claim)
+
+
+def import_pdfs(paths: list[Path]) -> None:
+    """Rebuild claims (form values + receipts) from PDFs this app made, e.g. from before the history."""
+    known = {b["path"] for c in all_claims() if (b := _read_json(c.build, None))}
+    for pdf in paths:
+        pdf = pdf.expanduser().resolve()
+        if str(pdf) in known:
+            print(f"  = {pdf.name}: already in the history")
+            continue
+        try:
+            values, receipts = F.read_back(pdf, TEMPLATE)
+        except Exception as e:
+            print(f"  ✗ {pdf.name}: {e}")
+            continue
+        claim = Claim.new(dt.datetime.fromtimestamp(pdf.stat().st_mtime))
+        claim.receipts.mkdir(parents=True)
+        items = []
+        for r in receipts:
+            att_id = uuid.uuid4().hex[:12]
+            (claim.receipts / att_id).write_bytes(r["data"])
+            items.append({"id": att_id, "name": r["name"], "kind": "pdf", "caption": "", "rotation": 0,
+                          "pages": r["pages"]})
+        claim.save_items(items)
+        _write_json(claim.draft, values)
+        _write_json(claim.build, {"path": str(pdf), "pages": F.pdf_page_count(pdf.read_bytes()),
+                                  "bytes": pdf.stat().st_size, "date": values.get(F.PLACE_DATE_FIELD, ""),
+                                  "built": _built_at(pdf)})
+        known.add(str(pdf))
+        print(f"  ✓ {pdf.name}: {values.get('Reiseziel') or '(no destination)'}, {len(items)} receipt(s)")
 
 
 # --------------------------------------------------------------------------- main
@@ -379,10 +572,16 @@ def main() -> None:
     ap.add_argument("--template", type=Path, default=TEMPLATE, help="the fillable MPI travel-expense form")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+    ap.add_argument("--import", dest="import_pdfs", nargs="+", type=Path, metavar="PDF",
+                    help="add PDFs made by this app to the history (form and receipts are read back), then exit")
     args = ap.parse_args()
     TEMPLATE = args.template.expanduser().resolve()
     if not TEMPLATE.exists():
         sys.exit(f"Form template not found: {TEMPLATE}")
+    migrate_legacy()
+    if args.import_pdfs:
+        import_pdfs(args.import_pdfs)
+        return
     port = _free_port(args.port)
     url = f"http://127.0.0.1:{port}/"
     print(f"\n  Travel expense claim → {url}\n  (Ctrl+C to quit)\n", flush=True)
