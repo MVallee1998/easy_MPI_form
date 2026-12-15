@@ -30,9 +30,13 @@ in that folder.
 
 The first start takes a minute: the app installs its libraries in its own folder (`.venv/`),
 not system-wide. Then it opens in your browser. Next time, just run `./run.sh` again, and
-press Ctrl+C in the terminal when you are done.
+press Ctrl+C in the terminal when you are done. About once a week, `./run.sh` also updates
+those libraries, for their security fixes.
 
-To update, run `git pull` in the folder. Your trips and signature are kept.
+To update the app, run `git pull` in the folder. Your trips and signature are kept: they
+are not in the app's folder (see [Privacy](#privacy)).
+
+To share the app with a colleague, send them the GitHub link.
 
 ## Use
 
@@ -60,7 +64,7 @@ Each form is made in a few steps:
    screenshots (paste with Ctrl+V, or ⌘V on a Mac). Caption, rotate, reorder or remove them.
 3. **Create PDF**: the form is flattened (no editable fields left) and signed; a
    reimbursement is followed by its receipts, each with a bookmark. The PDF is saved in
-   `output/`.
+   the folder *MPI business trips* in your Documents.
 
 ### Bring in your earlier forms
 
@@ -80,23 +84,33 @@ the list are skipped, so running it twice does no harm.
   connections from your own machine (127.0.0.1).
 - **Only your browser can open it.** The link the app opens contains a private key
   (`…/?key=…`), which your browser then remembers. Other users of the same computer can
-  neither open your forms nor read the `data/` and `output/` folders. If the page says
+  neither open your forms nor read your data and PDF folders. If the page says
   *This page needs its key*, open the link printed in the terminal. Don't share that link.
-- **Your data stays out of git.** `data/` and `output/` are in `.gitignore`.
+- **Your data is not in the app's folder.** Copying, zipping or committing the folder never
+  hands over your signature, forms or receipts. They are kept in your own data folder:
 
-| Path | What |
+  - macOS: `~/Library/Application Support/easy_MPI_form/`
+  - Linux: `~/.local/share/easy_MPI_form/`
+
+  and your PDFs in *MPI business trips* in your Documents. (Earlier versions kept them in
+  the app's `data/` and `output/` folders; the app moves them there when it starts.)
+- **Your signature is in every PDF you hand in**, as an image anyone can copy from the
+  PDF. Like any pasted signature, it proves little by itself: send your PDFs only to whom
+  they are for.
+
+| In your data folder | What |
 |---|---|
-| `data/signature.png` | your saved signature (remove it from the signature dialog) |
-| `data/profile.json` | name, address, department, cost center and place, filled in on new forms |
-| `data/missions/<id>/` | one folder per trip: its request (`request.json`), its reimbursement (`draft.json`, `receipts/`), and where their PDFs were saved |
-| `data/key` | the private key of the link |
-| `output/` | the PDFs you created |
+| `signature.png` | your saved signature (remove it from the signature dialog) |
+| `profile.json` | name, address, department, cost center and place, filled in on new forms |
+| `missions/<id>/` | one folder per trip: its request (`request.json`), its reimbursement (`draft.json`, `receipts/`), and where their PDFs were saved |
+| `key` | the private key of the link |
 
 ## Options
 
 ```bash
 ./run.sh --port 9000                  # another port (default 8765)
 ./run.sh --no-browser                 # only print the link
+./run.sh --data DIR --output DIR      # keep your data, or your PDFs, somewhere else
 ./run.sh --request-template form.pdf  # another version of the request form
 ./run.sh --template form.pdf          # another version of the reimbursement form
 ./run.sh --import FOLDER_OR_PDF...    # add earlier forms to the list (see above)

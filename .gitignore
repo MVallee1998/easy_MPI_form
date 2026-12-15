@@ -1,5 +1,5 @@
 .venv/
 __pycache__/
-# personal data: saved signature, profile, current claim, generated PDFs
+# personal data of earlier versions (the app now keeps it outside its folder, and moves these there)
 data/
 output/

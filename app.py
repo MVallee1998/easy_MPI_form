@@ -32,15 +32,11 @@ from flask import Flask, abort, jsonify, redirect, request, send_file, send_from
 import formpdf as F
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"  # profile + saved signature (kept between trips) + every trip
-MISSIONS = DATA / "missions"  # one folder per business trip, see Mission
-OUTPUT = ROOT / "output"
-PROFILE = DATA / "profile.json"
-SIGNATURE = DATA / "signature.png"
-KEY_FILE = DATA / "key"  # secret in the link the app opens; the browser then keeps it in a cookie
-OPENER = DATA / "open.html"  # Linux: the browser is given this file, which redirects to the link
-# 127.0.0.1 cookies are shared by all ports, so each install gets its own cookie name
-COOKIE = "easy_mpi_form_" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]
+APP_NAME = "easy_MPI_form"
+# Personal data and PDFs are kept outside the app's folder, so copying or zipping the folder never
+# hands them over. Where exactly is set in set_dirs(), from main().
+DATA = OUTPUT = MISSIONS = PROFILE = SIGNATURE = KEY_FILE = OPENER = Path()
+COOKIE = ""
 CLIENT_HEADER = ("X-Requested-With", "easy-mpi-form")
 MISSION_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
 # in a mission's folder: the values typed into each form, and where its PDF was last written
@@ -59,6 +55,39 @@ _lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- storage helpers
+
+
+def default_data_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / APP_NAME
+
+
+def default_output_dir() -> Path:
+    """The PDFs go where people look for their documents."""
+    docs = Path.home() / "Documents"
+    if sys.platform != "darwin":
+        try:  # the Documents folder may have another name, e.g. in another language
+            found = subprocess.run(["xdg-user-dir", "DOCUMENTS"], capture_output=True, text=True, timeout=5).stdout
+            if found.strip() and Path(found.strip()) != Path.home():
+                docs = Path(found.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return docs / "MPI business trips"
+
+
+def set_dirs(data: Path, output: Path) -> None:
+    global DATA, OUTPUT, MISSIONS, PROFILE, SIGNATURE, KEY_FILE, OPENER, COOKIE
+    DATA, OUTPUT = data, output
+    MISSIONS = DATA / "missions"  # one folder per business trip, see Mission
+    PROFILE = DATA / "profile.json"  # name, address… and the signature size, kept between trips
+    SIGNATURE = DATA / "signature.png"
+    KEY_FILE = DATA / "key"  # secret in the link the app opens; the browser then keeps it in a cookie
+    # Linux: the browser is given this file, which redirects to the link. It's not in DATA, as browsers
+    # installed as snaps (Ubuntu) can't read hidden folders like ~/.local.
+    OPENER = OUTPUT / ".open.html"
+    # 127.0.0.1 cookies are shared by all ports, so each data folder gets its own cookie name
+    COOKIE = "easy_mpi_form_" + hashlib.sha256(str(DATA).encode()).hexdigest()[:8]
 
 
 def make_private(folder: Path) -> None:
@@ -563,12 +592,38 @@ def receipt_thumb(mid, rid):
 # --------------------------------------------------------------------------- earlier data + import
 
 
+def move_out_of_app_folder() -> None:
+    """Earlier versions kept data/ and output/ in the app's folder, where copying or zipping the folder
+    would hand them over: move them to their own places."""
+    old_output = ROOT / "output"
+    for old, new in ((ROOT / "data", DATA), (old_output, OUTPUT)):
+        if not old.is_dir():
+            continue
+        if new.exists() and any(new.iterdir()):
+            print(f"  ! Not moved: {old}, as {new} already has files. Move what you need by hand.", file=sys.stderr)
+            continue
+        new.parent.mkdir(parents=True, exist_ok=True)
+        if new.exists():
+            new.rmdir()
+        shutil.move(str(old), str(new))
+        print(f"  Moved {old} → {new}")
+    for m in all_missions():  # the records of where each PDF was made
+        for p in (m.request, m.claim):
+            b = _read_json(p.build_file, None)
+            path = Path((b or {}).get("path", ""))
+            if b and path.is_relative_to(old_output) and (moved := OUTPUT / path.relative_to(old_output)).exists():
+                st = p.build_file.stat()
+                _write_json(p.build_file, {**b, "path": str(moved)})
+                os.utime(p.build_file, (st.st_atime, st.st_mtime))  # keeps "changed since its PDF" right
+
+
 def migrate() -> None:
     """Before travel requests, claims were kept in data/claims/ and the one shown in active_claim.txt."""
     old = DATA / "claims"
     if old.is_dir() and not MISSIONS.exists():
         old.rename(MISSIONS)
-    (DATA / "active_claim.txt").unlink(missing_ok=True)
+    for stale in ("active_claim.txt", "open.html"):
+        (DATA / stale).unlink(missing_ok=True)
 
 
 def drop_empty_missions() -> None:
@@ -714,6 +769,10 @@ def main() -> None:
                     help="the fillable reimbursement form (Reisekostenabrechnung)")
     ap.add_argument("--request-template", type=Path, default=TEMPLATES["request"],
                     help="the fillable travel request form (Dienstreiseantrag)")
+    ap.add_argument("--data", type=Path, help=f"where your signature, profile and trips are kept "
+                                              f"(default: {default_data_dir()})")
+    ap.add_argument("--output", type=Path, help="where the PDFs go (default: the folder 'MPI business trips' "
+                                                "in your Documents)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
     ap.add_argument("--import", dest="import_pdfs", nargs="+", type=Path, metavar="PDF_OR_FOLDER",
@@ -724,6 +783,10 @@ def main() -> None:
         TEMPLATES[kind] = path.expanduser().resolve()
         if not TEMPLATES[kind].exists():
             sys.exit(f"Form template not found: {TEMPLATES[kind]}")
+    set_dirs((args.data or default_data_dir()).expanduser().resolve(),
+             (args.output or default_output_dir()).expanduser().resolve())
+    if args.data is None and args.output is None:
+        move_out_of_app_folder()
     make_private(DATA)
     make_private(OUTPUT)
     migrate()
@@ -734,8 +797,8 @@ def main() -> None:
     KEY = load_key()
     port = _free_port(args.port)
     url = f"http://127.0.0.1:{port}/?key={KEY}"
-    print(f"\n  Business trips → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n",
-          flush=True)
+    print(f"\n  Business trips → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n"
+          f"  Your PDFs are saved in {OUTPUT}\n", flush=True)
     if not args.no_browser:
         threading.Timer(0.8, open_browser, args=(url,)).start()
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
