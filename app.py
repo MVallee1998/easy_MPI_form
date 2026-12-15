@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Travel-expense claim builder: fill + sign the MPI form, add receipts, get one PDF.
+"""Business trips at the MPI: the travel request before the trip, the reimbursement claim after it.
+Fill and sign each form in the browser, add receipts to the claim, get one PDF per form.
 
-Run:  ./run.sh            (or: .venv/bin/python app.py [--template FORM.pdf] [--port 8765])
-      ./run.sh --import output/*.pdf   (add PDFs made by this app to the history)
+Run:  ./run.sh            (or: .venv/bin/python app.py [--port 8765])
+      ./run.sh --import FOLDER_OR_PDF...   (add earlier requests and claims to the list)
 """
 
 from __future__ import annotations
@@ -31,10 +32,8 @@ from flask import Flask, abort, jsonify, redirect, request, send_file, send_from
 import formpdf as F
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"  # profile + saved signature (kept between claims) + every claim
-CLAIMS = DATA / "claims"  # one folder per claim, see Claim
-ACTIVE = DATA / "active_claim.txt"  # id of the claim the app shows
-LEGACY_WORK = DATA / "current"  # where earlier versions kept their single claim
+DATA = ROOT / "data"  # profile + saved signature (kept between trips) + every trip
+MISSIONS = DATA / "missions"  # one folder per business trip, see Mission
 OUTPUT = ROOT / "output"
 PROFILE = DATA / "profile.json"
 SIGNATURE = DATA / "signature.png"
@@ -43,13 +42,19 @@ OPENER = DATA / "open.html"  # Linux: the browser is given this file, which redi
 # 127.0.0.1 cookies are shared by all ports, so each install gets its own cookie name
 COOKIE = "easy_mpi_form_" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]
 CLIENT_HEADER = ("X-Requested-With", "easy-mpi-form")
-CLAIM_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
+MISSION_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
+# in a mission's folder: the values typed into each form, and where its PDF was last written
+PART_FILES = {"request": ("request.json", "request_build.json"), "claim": ("draft.json", "build.json")}
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
-TEMPLATE: Path = ROOT / "2024_Reisekostenabrechnung-englisch.pdf"
+TEMPLATES = {  # the blank fillable forms
+    "request": ROOT / "2025-Dienstreiseantrag-englisch.pdf",
+    "claim": ROOT / "2024_Reisekostenabrechnung-englisch.pdf",
+}
 KEY = ""  # set in main()
-_form_cache: dict = {}
+_forms: dict = {}  # form kind -> its fields, see F.describe_form
+_backgrounds: dict = {}  # form kind -> PNG of the empty form
 _lock = threading.Lock()
 
 
@@ -97,33 +102,60 @@ def _write_json(path: Path, obj) -> None:
     tmp.replace(path)
 
 
-def form() -> dict:
-    if not _form_cache:
-        _form_cache.update(F.describe_form(TEMPLATE))
-    return _form_cache
+def form(kind: str) -> dict:
+    if kind not in _forms:
+        _forms[kind] = F.describe_form(TEMPLATES[kind], F.FORMS[kind])
+    return _forms[kind]
 
 
-# --------------------------------------------------------------------------- claims
+# --------------------------------------------------------------------------- missions
 
 
-class Claim:
-    """One claim = one folder: draft.json (form values), manifest.json + receipts/ (the receipts in
-    order), build.json (where its PDF was last written). Claims are edited in place."""
+class Part:
+    """One form of a mission, its request or its claim: the values typed in, and where its PDF went."""
 
-    def __init__(self, cid: str):
-        self.id = cid
-        self.dir = CLAIMS / cid
-        self.draft = self.dir / "draft.json"
-        self.manifest = self.dir / "manifest.json"
-        self.receipts = self.dir / "receipts"
-        self.build = self.dir / "build.json"
-
-    @staticmethod
-    def new(created: dt.datetime | None = None) -> "Claim":
-        return Claim(f"{created or dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}")
+    def __init__(self, mission: Mission, kind: str):
+        self.mission = mission
+        self.kind = kind
+        self.spec = F.FORMS[kind]
+        values_name, build_name = PART_FILES[kind]
+        self.values_file = mission.dir / values_name
+        self.build_file = mission.dir / build_name
 
     def values(self) -> dict | None:
-        return _read_json(self.draft, None)
+        return _read_json(self.values_file, None)
+
+    def last_build(self) -> dict | None:
+        b = _read_json(self.build_file, None)
+        return b if b and Path(b.get("path", "")).exists() else None
+
+    def has_content(self) -> bool:
+        """Anything beyond what a new form starts with (profile fields, place and date)?"""
+        if self.build_file.exists() or (self.kind == "claim" and self.mission.items()):
+            return True
+        blank = F.blank_values(form(self.kind), self.spec)
+        skip = {*self.spec.personal_fields, self.spec.place_date_field}
+        return any(v != blank.get(k) for k, v in (self.values() or {}).items() if k not in skip)
+
+
+class Mission:
+    """One business trip = one folder: its request (request.json, request_build.json) and its
+    reimbursement claim (draft.json, manifest.json + receipts/, build.json). Edited in place."""
+
+    def __init__(self, mid: str):
+        self.id = mid
+        self.dir = MISSIONS / mid
+        self.manifest = self.dir / "manifest.json"  # the claim's receipts, in order
+        self.receipts = self.dir / "receipts"
+        self.request = Part(self, "request")
+        self.claim = Part(self, "claim")
+
+    @staticmethod
+    def new(created: dt.datetime | None = None) -> Mission:
+        return Mission(f"{created or dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}")
+
+    def part(self, kind: str) -> Part:
+        return self.request if kind == "request" else self.claim
 
     def items(self) -> list[dict]:
         return _read_json(self.manifest, [])
@@ -131,113 +163,86 @@ class Claim:
     def save_items(self, items: list[dict]) -> None:
         _write_json(self.manifest, items)
 
-    def last_build(self) -> dict | None:
-        b = _read_json(self.build, None)
-        return b if b and Path(b.get("path", "")).exists() else None
-
     def has_content(self) -> bool:
-        """Anything beyond what a new claim starts with (profile fields, place and date)?"""
-        if self.items() or self.build.exists():
-            return True
-        blank = F.blank_values(form())
-        skip = {*F.PERSONAL_FIELDS, F.PLACE_DATE_FIELD}
-        return any(v != blank.get(k) for k, v in (self.values() or {}).items() if k not in skip)
+        return self.request.has_content() or self.claim.has_content()
+
+    def start(self) -> dt.date:
+        """When the trip starts, as far as its forms say; else when the mission was created."""
+        for part in (self.request, self.claim):
+            values = part.values() or {}
+            for k in (*part.spec.span_fields[:1], *part.spec.start_fields):
+                if day := F.parse_date(values.get(k)):
+                    return day
+        return dt.datetime.strptime(self.id[:8], "%Y%m%d").date()
 
 
-def all_claims() -> list[Claim]:
-    if not CLAIMS.is_dir():
+def all_missions() -> list[Mission]:
+    if not MISSIONS.is_dir():
         return []
-    return sorted((Claim(p.name) for p in CLAIMS.iterdir() if p.is_dir() and CLAIM_ID.fullmatch(p.name)),
-                  key=lambda c: c.id, reverse=True)  # newest first
+    return [Mission(p.name) for p in MISSIONS.iterdir() if p.is_dir() and MISSION_ID.fullmatch(p.name)]
 
 
-def set_active(claim: Claim) -> None:
-    ACTIVE.parent.mkdir(parents=True, exist_ok=True)
-    ACTIVE.write_text(claim.id, encoding="utf-8")
-
-
-def active() -> Claim:
-    try:
-        cid = ACTIVE.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        cid = ""
-    if not CLAIM_ID.fullmatch(cid):
-        claim = Claim.new()
-        set_active(claim)
-        return claim
-    return Claim(cid)
-
-
-def current() -> Claim:
-    """The claim a request is about: the one named in it (the page sends the claim it shows, so a
-    late autosave can't land in another claim), else the active one."""
-    cid = request.args.get("claim") or request.headers.get("X-Claim") or ""
-    return Claim(cid) if CLAIM_ID.fullmatch(cid) else active()
-
-
-def existing(cid: str) -> Claim:
-    if not CLAIM_ID.fullmatch(cid) or not (CLAIMS / cid).is_dir():
+def mission(mid: str) -> Mission:
+    if not MISSION_ID.fullmatch(mid):
         abort(404)
-    return Claim(cid)
+    return Mission(mid)  # its folder is made when something is saved in it
 
 
-def switch_to(target: Claim) -> None:
-    """Show another claim; the one we leave is dropped only if nothing was entered in it."""
-    old = active()
-    if old.id != target.id and not old.has_content():
-        shutil.rmtree(old.dir, ignore_errors=True)
-    set_active(target)
+def part_of(mid: str, kind: str) -> Part:
+    if kind not in F.FORMS:
+        abort(404)
+    return mission(mid).part(kind)
 
 
-def summary(c: Claim, active_id: str) -> dict:
-    v = c.values() or {}
-    b = c.last_build()
-    dates = [d for i in range(1, 6) if (d := str(v.get(f"{i} - Datum", "")).strip())]
-    stamps = [p.stat().st_mtime for p in (c.draft, c.manifest) if p.exists()]
-    edited = max(stamps, default=c.dir.stat().st_mtime)
+def _span(texts) -> str:
+    """'first – last' of the dates filled in, all in one format."""
+    texts = [t for t in map(F.one_line, texts) if t]
+    shown = [d.strftime(F.DATE_FORMAT) if (d := F.parse_date(t)) else t for t in texts]
+    return " – ".join(dict.fromkeys((shown[0], shown[-1]))) if shown else ""
+
+
+def part_summary(p: Part) -> dict | None:
+    if not p.has_content():
+        return None
+    v = p.values() or {}
+    b = p.last_build()
+    files = [p.values_file, p.mission.manifest] if p.kind == "claim" else [p.values_file]
+    edited = max((f.stat().st_mtime for f in files if f.exists()), default=p.mission.dir.stat().st_mtime)
     return {
-        "id": c.id,
-        "active": c.id == active_id,
-        "destination": str(v.get("Reiseziel", "")).strip(),
-        "purpose": str(v.get("Reisezweck", "")).strip(),
-        "dates": " – ".join(dict.fromkeys((dates[0], dates[-1]))) if dates else "",
-        "receipts": len(c.items()),
+        "destination": F.one_line(v.get("Reiseziel")),
+        "purpose": F.one_line(v.get("Reisezweck")),
+        "dates": _span(v.get(k) for k in p.spec.span_fields),
+        "receipts": len(p.mission.items()) if p.kind == "claim" else 0,
         "edited": dt.datetime.fromtimestamp(edited).isoformat(timespec="minutes"),
-        "pdf": b and {"name": Path(b["path"]).name, "built": b.get("built", ""),
-                      "changedSince": edited > c.build.stat().st_mtime},
+        "pdf": b and {"name": Path(b["path"]).name, "built": b.get("built", ""), "imported": bool(b.get("source")),
+                      "changedSince": edited > p.build_file.stat().st_mtime},
     }
 
 
-def find(claim: Claim, att_id: str) -> dict:
-    for item in claim.items():
-        if item["id"] == att_id:
-            return item
-    abort(404)
-
-
-def initial_values(claim: Claim) -> dict:
-    """The claim's draft if it has one; else the template (first run) or a clean form + profile."""
-    fm = form()
-    draft = claim.values()
-    profile = _read_json(PROFILE, None)
-    if draft is not None:
-        values = {**F.blank_values(fm), **draft}
-    elif not (profile or {}).get("fields"):  # first run: start from what's in the template PDF
-        values = dict(fm["templateValues"])
+def initial_values(p: Part) -> dict:
+    """The form as saved; a new one starts from the profile and, for a claim, from the trip's request."""
+    spec = p.spec
+    values = F.blank_values(form(p.kind), spec)
+    saved = p.values()
+    profile = _read_json(PROFILE, {})
+    if saved is not None:
+        values.update(saved)
     else:
-        values = {**F.blank_values(fm), **profile.get("fields", {})}
-    place = F.place_from(values.get(F.PLACE_DATE_FIELD, "")) or (profile or {}).get("place", "")
-    values[F.PLACE_DATE_FIELD] = F.place_and_date(place)
+        values.update({k: v for k, v in profile.get("fields", {}).items() if k in values})
+        if p.kind == "claim" and (req := p.mission.request.values()):
+            values.update({k: v for k, v in F.claim_from_request(req).items() if k in values})
+    place = F.place_from(values.get(spec.place_date_field, "")) or profile.get("place", "")
+    values[spec.place_date_field] = F.place_and_date(place)
     return values
 
 
-def default_filename(values: dict, claim: Claim) -> str:
-    b = claim.last_build()
-    if b:  # creating the PDF of an earlier claim again replaces its PDF
-        p = Path(b["path"])
-        return p.name if p.parent == OUTPUT else str(p)
-    dest = re.sub(r"[^\w-]+", "_", values.get("Reiseziel", "").strip(), flags=re.UNICODE).strip("_")
-    return f"Reisekosten_{dt.date.today().isoformat()}{'_' + dest if dest else ''}.pdf"
+def default_filename(values: dict, p: Part) -> str:
+    b = p.last_build()
+    if b and not b.get("source"):  # making the PDF again replaces it (unless it is a form imported as is)
+        path = Path(b["path"])
+        return path.name if path.parent == OUTPUT else str(path)
+    dest = re.sub(r"[^\w-]+", "_", F.one_line(values.get("Reiseziel")), flags=re.UNICODE)[:40].strip("_")
+    return f"{p.spec.file_prefix}_{dt.date.today().isoformat()}{'_' + dest if dest else ''}.pdf"
 
 
 def resolve_output(name: str) -> Path:
@@ -257,7 +262,7 @@ def public(item: dict) -> dict:
 # --------------------------------------------------------------------------- request guard
 
 
-LOCKED_PAGE = """<!doctype html><meta charset="utf-8"><title>Travel expense claim</title>
+LOCKED_PAGE = """<!doctype html><meta charset="utf-8"><title>Business trips</title>
 <p style="font:16px/1.5 sans-serif;max-width:34em;margin:4em auto">This page needs its key.
 Open the link printed in the terminal where <code>./run.sh</code> is running
 (it ends in <code>?key=…</code>).</p>"""
@@ -289,7 +294,7 @@ def guard():
         abort(403)
 
 
-# --------------------------------------------------------------------------- routes: page + form
+# --------------------------------------------------------------------------- routes: page + list of trips
 
 
 @app.get("/")
@@ -297,80 +302,116 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
-def state() -> dict:
-    claim = active()
-    values = initial_values(claim)
-    fm = form()
+@app.get("/api/forms/<kind>.png")
+def form_png(kind):
+    if kind not in F.FORMS:
+        abort(404)
+    if kind not in _backgrounds:
+        _backgrounds[kind] = F.render_background(TEMPLATES[kind])
+    return send_file(io.BytesIO(_backgrounds[kind]), mimetype="image/png", max_age=3600)
+
+
+@app.get("/api/missions")
+def list_missions():
+    rows = [{"id": m.id, "start": m.start().isoformat(), "request": part_summary(m.request),
+             "claim": part_summary(m.claim)} for m in all_missions() if m.has_content()]
+    rows.sort(key=lambda r: (r["start"], r["id"]), reverse=True)  # latest trip first
+    return jsonify(missions=rows)
+
+
+@app.post("/api/missions")
+def new_mission():
+    return jsonify(id=Mission.new().id)
+
+
+@app.delete("/api/missions/<mid>")
+def delete_mission(mid):
+    with _lock:
+        shutil.rmtree(mission(mid).dir, ignore_errors=True)
+    return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- routes: one form of a trip
+
+
+def state(p: Part) -> dict:
+    values = initial_values(p)
+    fm = form(p.kind)
     return dict(
-        claimId=claim.id,
-        lastBuild=claim.last_build(),
+        missionId=p.mission.id,
+        form=p.kind,
+        lastBuild=p.last_build(),
         fields=fm["fields"],
         pageWidthPt=fm["pageWidthPt"],
         pageHeightPt=fm["pageHeightPt"],
         signatureBox=fm["signatureBox"],
-        exclusivePairs=F.EXCLUSIVE_PAIRS,
-        placeDateField=F.PLACE_DATE_FIELD,
+        exclusivePairs=p.spec.exclusive_pairs,
+        placeDateField=p.spec.place_date_field,
+        spanFields=p.spec.span_fields,
         values=values,
-        **signature_info(),
-        attachments=[public(i) for i in claim.items()],
-        defaultFilename=default_filename(values, claim),
+        **signature_info(p.kind),
+        attachments=[public(i) for i in p.mission.items()] if p.kind == "claim" else [],
+        defaultFilename=default_filename(values, p),
         outputDir=str(OUTPUT),
-        template=TEMPLATE.name,
     )
 
 
-@app.get("/api/state")
-def get_state():
-    return jsonify(state())
+@app.get("/api/missions/<mid>/<kind>")
+def get_part(mid, kind):
+    return jsonify(state(part_of(mid, kind)))
 
 
-@app.get("/api/form.png")
-def form_png():
-    if "png" not in _form_cache:
-        form()
-        _form_cache["png"] = F.render_background(TEMPLATE)
-    return send_file(io.BytesIO(_form_cache["png"]), mimetype="image/png", max_age=3600)
-
-
-@app.post("/api/draft")
-def save_draft():
-    claim = current()
+@app.post("/api/missions/<mid>/<kind>/draft")
+def save_draft(mid, kind):
+    p = part_of(mid, kind)
     values = request.get_json(force=True).get("values", {})
-    _write_json(claim.draft, values)
-    return jsonify(ok=True, defaultFilename=default_filename(values, claim))
+    _write_json(p.values_file, values)
+    return jsonify(ok=True, defaultFilename=default_filename(values, p))
 
 
-# --------------------------------------------------------------------------- routes: history
+@app.post("/api/missions/<mid>/<kind>/build")
+def build(mid, kind):
+    p = part_of(mid, kind)
+    body = request.get_json(force=True)
+    values = body.get("values", {})
+    out = resolve_output(body.get("filename", ""))
+    m = p.mission
+    attachments = [{**i, "data": (m.receipts / i["id"]).read_bytes()} for i in m.items()] if kind == "claim" else []
+    signature = SIGNATURE.read_bytes() if SIGNATURE.exists() else None
+    try:
+        result = F.build(TEMPLATES[kind], p.spec, values, signature, attachments, out, signature_scale())
+    except Exception as e:  # surface the reason in the UI instead of a bare 500
+        app.logger.exception("build failed")
+        return jsonify(error=f"Building the PDF failed: {e}"), 500
+    _write_json(p.values_file, values)
+    fields = _read_json(PROFILE, {}).get("fields", {})
+    update_profile(place=F.place_from(values.get(p.spec.place_date_field, "")),
+                   fields={**fields, **{k: values.get(k, "") for k in p.spec.personal_fields}})
+    _write_json(p.build_file, {**result, "built": dt.datetime.now().isoformat(timespec="seconds")})  # last
+    return jsonify(result)
 
 
-@app.post("/api/claims/new")
-def new_claim():
-    with _lock:
-        switch_to(Claim.new())
-    return jsonify(state())
+def _last_output(p: Part) -> Path:
+    b = p.last_build()
+    if not b:
+        abort(404)
+    return Path(b["path"])
 
 
-@app.get("/api/claims")
-def list_claims():
-    active_id = active().id
-    return jsonify(claims=[summary(c, active_id) for c in all_claims() if c.has_content()])
+@app.get("/api/missions/<mid>/<kind>/pdf")
+def output_pdf(mid, kind):
+    return send_file(_last_output(part_of(mid, kind)), mimetype="application/pdf", max_age=0)
 
 
-@app.post("/api/claims/<cid>/open")
-def open_claim(cid):
-    claim = existing(cid)
-    with _lock:
-        switch_to(claim)
-    return jsonify(state())
-
-
-@app.delete("/api/claims/<cid>")
-def delete_claim(cid):
-    claim = existing(cid)
-    with _lock:
-        if claim.id == active().id:
-            set_active(Claim.new())
-        shutil.rmtree(claim.dir, ignore_errors=True)
+@app.post("/api/missions/<mid>/<kind>/open")
+def open_output(mid, kind):
+    p = _last_output(part_of(mid, kind))
+    target = p.parent if request.get_json(force=True).get("what") == "folder" else p
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.Popen([opener, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return jsonify(error=f"'{opener}' not found; the file is at {p}"), 500
     return jsonify(ok=True)
 
 
@@ -387,21 +428,28 @@ def signature_scale() -> float:
     return F.clamp_scale(_read_json(PROFILE, {}).get("signatureScale", 1.0))
 
 
-def signature_info() -> dict:
-    """Whether we have a signature, and where exactly it lands on the page (in %)."""
+def signature_info(kind: str) -> dict:
+    """Whether we have a signature, and where exactly it lands on this form's page (in %)."""
     scale = signature_scale()
     if not SIGNATURE.exists():
         return {"hasSignature": False, "signaturePlacement": None, "signatureScale": scale}
-    fm = form()
+    fm = form(kind)
     page = F.pymupdf.Rect(0, 0, fm["pageWidthPt"], fm["pageHeightPt"])
-    rect = F.signature_rect(SIGNATURE.read_bytes(), scale)
+    rect = F.signature_rect(SIGNATURE.read_bytes(), F.FORMS[kind], scale)
     return {"hasSignature": True, "signaturePlacement": F.rect_pct(rect, page), "signatureScale": scale}
+
+
+def _form_arg() -> str:
+    kind = request.args.get("form", "claim")
+    if kind not in F.FORMS:
+        abort(404)
+    return kind
 
 
 @app.post("/api/signature/scale")
 def set_signature_scale():
     update_profile(signatureScale=F.clamp_scale(request.get_json(force=True).get("scale")))
-    return jsonify(signature_info())
+    return jsonify(signature_info(_form_arg()))
 
 
 @app.get("/api/signature.png")
@@ -421,20 +469,28 @@ def put_signature():
         return send_file(io.BytesIO(png), mimetype="image/png")
     DATA.mkdir(parents=True, exist_ok=True)
     SIGNATURE.write_bytes(png)
-    return jsonify(signature_info())
+    return jsonify(signature_info(_form_arg()))
 
 
 @app.delete("/api/signature")
 def delete_signature():
     SIGNATURE.unlink(missing_ok=True)
-    return jsonify(signature_info())
+    return jsonify(signature_info(_form_arg()))
 
 
-# --------------------------------------------------------------------------- routes: receipts
+# --------------------------------------------------------------------------- routes: receipts of a claim
 
 
-@app.post("/api/attachments")
-def add_attachment():
+def find(m: Mission, rid: str) -> dict:
+    for item in m.items():
+        if item["id"] == rid:
+            return item
+    abort(404)
+
+
+@app.post("/api/missions/<mid>/claim/receipts")
+def add_receipt(mid):
+    m = mission(mid)
     f = request.files.get("file")
     if not f:
         return jsonify(error="No file received."), 400
@@ -443,172 +499,185 @@ def add_attachment():
         kind = F.sniff(data)
     except ValueError as e:
         return jsonify(error=str(e)), 400
-    claim = current()
-    att_id = uuid.uuid4().hex[:12]
-    name = Path(f.filename or "receipt").name
-    claim.receipts.mkdir(parents=True, exist_ok=True)
-    (claim.receipts / att_id).write_bytes(data)
+    rid = uuid.uuid4().hex[:12]
+    m.receipts.mkdir(parents=True, exist_ok=True)
+    (m.receipts / rid).write_bytes(data)
     item = {
-        "id": att_id,
-        "name": name,
+        "id": rid,
+        "name": Path(f.filename or "receipt").name,
         "kind": kind,
         "caption": request.form.get("caption", ""),
         "rotation": 0,
         "pages": F.pdf_page_count(data) if kind == "pdf" else 1,
     }
     with _lock:
-        claim.save_items(claim.items() + [item])
+        m.save_items(m.items() + [item])
     return jsonify(public(item))
 
 
-@app.patch("/api/attachments/<att_id>")
-def edit_attachment(att_id):
+@app.patch("/api/missions/<mid>/claim/receipts/<rid>")
+def edit_receipt(mid, rid):
     body = request.get_json(force=True)
-    claim = current()
+    m = mission(mid)
     with _lock:
-        items = claim.items()
+        items = m.items()
         for item in items:
-            if item["id"] == att_id:
+            if item["id"] == rid:
                 if "caption" in body:
                     item["caption"] = str(body["caption"])[:200]
                 if "rotation" in body:
                     item["rotation"] = int(body["rotation"]) % 360
-                claim.save_items(items)
+                m.save_items(items)
                 return jsonify(public(item))
     abort(404)
 
 
-@app.delete("/api/attachments/<att_id>")
-def delete_attachment(att_id):
-    claim = current()
+@app.delete("/api/missions/<mid>/claim/receipts/<rid>")
+def delete_receipt(mid, rid):
+    m = mission(mid)
     with _lock:
-        claim.save_items([i for i in claim.items() if i["id"] != att_id])
-        (claim.receipts / att_id).unlink(missing_ok=True)
+        m.save_items([i for i in m.items() if i["id"] != rid])
+        (m.receipts / rid).unlink(missing_ok=True)
     return jsonify(ok=True)
 
 
-@app.post("/api/attachments/order")
-def reorder():
+@app.post("/api/missions/<mid>/claim/receipts/order")
+def reorder_receipts(mid):
     ids = request.get_json(force=True).get("ids", [])
-    claim = current()
+    m = mission(mid)
     with _lock:
-        by_id = {i["id"]: i for i in claim.items()}
-        ordered = [by_id.pop(i) for i in ids if i in by_id] + list(by_id.values())
-        claim.save_items(ordered)
+        by_id = {i["id"]: i for i in m.items()}
+        m.save_items([by_id.pop(i) for i in ids if i in by_id] + list(by_id.values()))
     return jsonify(ok=True)
 
 
-@app.get("/api/attachments/<att_id>/thumb")
-def attachment_thumb(att_id):
-    claim = current()
-    item = find(claim, att_id)
-    data = (claim.receipts / att_id).read_bytes()
-    img = F.thumbnail(data, item["kind"], item["rotation"])
+@app.get("/api/missions/<mid>/claim/receipts/<rid>/thumb")
+def receipt_thumb(mid, rid):
+    m = mission(mid)
+    item = find(m, rid)
+    img = F.thumbnail((m.receipts / rid).read_bytes(), item["kind"], item["rotation"])
     mime = "image/png" if img[:4] == b"\x89PNG" else "image/jpeg"
     return send_file(io.BytesIO(img), mimetype=mime, max_age=0)
 
 
-# --------------------------------------------------------------------------- routes: build
+# --------------------------------------------------------------------------- earlier data + import
 
 
-@app.post("/api/build")
-def build():
-    body = request.get_json(force=True)
-    claim = current()
-    values = body.get("values", {})
-    out = resolve_output(body.get("filename", ""))
-    attachments = [{**i, "data": (claim.receipts / i["id"]).read_bytes()} for i in claim.items()]
-    signature = SIGNATURE.read_bytes() if SIGNATURE.exists() else None
-    try:
-        result = F.build(TEMPLATE, values, signature, attachments, out, signature_scale())
-    except Exception as e:  # surface the reason in the UI instead of a bare 500
-        app.logger.exception("build failed")
-        return jsonify(error=f"Building the PDF failed: {e}"), 500
-    _write_json(claim.draft, values)
-    update_profile(
-        place=F.place_from(values.get(F.PLACE_DATE_FIELD, "")),
-        fields={k: values.get(k, "") for k in F.PERSONAL_FIELDS},
-    )
-    _write_json(claim.build, {**result, "built": dt.datetime.now().isoformat(timespec="seconds")})  # last
-    return jsonify(result)
+def migrate() -> None:
+    """Before travel requests, claims were kept in data/claims/ and the one shown in active_claim.txt."""
+    old = DATA / "claims"
+    if old.is_dir() and not MISSIONS.exists():
+        old.rename(MISSIONS)
+    (DATA / "active_claim.txt").unlink(missing_ok=True)
 
 
-def _last_output() -> Path:
-    b = current().last_build()
-    if not b:
-        abort(404)
-    return Path(b["path"])
-
-
-@app.get("/api/output.pdf")
-def output_pdf():
-    return send_file(_last_output(), mimetype="application/pdf", max_age=0)
-
-
-@app.post("/api/open")
-def open_output():
-    p = _last_output()
-    target = p.parent if request.get_json(force=True).get("what") == "folder" else p
-    opener = "open" if sys.platform == "darwin" else "xdg-open"
-    try:
-        subprocess.Popen([opener, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:
-        return jsonify(error=f"'{opener}' not found; the file is at {p}"), 500
-    return jsonify(ok=True)
-
-
-# --------------------------------------------------------------------------- legacy data + import
+def drop_empty_missions() -> None:
+    for m in all_missions():
+        if not m.has_content():
+            shutil.rmtree(m.dir, ignore_errors=True)
 
 
 def _built_at(path: Path) -> str:
     return dt.datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
 
 
-def migrate_legacy() -> None:
-    """Earlier versions kept one claim in data/current/: make it a claim of the history."""
-    if not LEGACY_WORK.is_dir():
-        return
-    stamp = max((p.stat().st_mtime for p in LEGACY_WORK.rglob("*")), default=LEGACY_WORK.stat().st_mtime)
-    claim = Claim.new(dt.datetime.fromtimestamp(stamp))
-    CLAIMS.mkdir(parents=True, exist_ok=True)
-    LEGACY_WORK.rename(claim.dir)
-    last = claim.dir / "last_output.txt"
-    if last.exists():
-        pdf = Path(last.read_text(encoding="utf-8").strip())
-        if pdf.is_file():
-            _write_json(claim.build, {"path": str(pdf), "bytes": pdf.stat().st_size, "built": _built_at(pdf)})
-        last.unlink()
-    set_active(claim)
+def read_any(pdf: Path) -> tuple[str, dict, list[dict], bool]:
+    """(form kind, values, receipts, filled in a PDF viewer?) of a request or claim PDF."""
+    fields = F.read_fields(pdf)
+    if fields:  # filled in a PDF viewer: the fields are still there
+        names = {k: {f["name"] for f in form(k)["fields"]} for k in F.FORMS}
+        kind = max(F.FORMS, key=lambda k: len(fields.keys() & names[k]))
+        if len(fields.keys() & names[kind]) < 0.8 * len(names[kind]):
+            raise ValueError("a PDF form, but not one of the two this app knows")
+        return kind, {k: v for k, v in fields.items() if k in names[kind]}, [], True
+    kind = F.made_by_app(pdf)
+    if not kind:
+        raise ValueError("no form fields to read (a printed or scanned form can't be read back)")
+    values, receipts = F.read_back(pdf, TEMPLATES[kind])
+    return kind, values, receipts, False
+
+
+def _trip_key(values: dict) -> tuple:
+    return tuple(F.one_line(values.get(k)).lower() for k in ("Reiseziel", "Reisezweck", "am/vom", "bis"))
 
 
 def import_pdfs(paths: list[Path]) -> None:
-    """Rebuild claims (form values + receipts) from PDFs this app made, e.g. from before the history."""
-    known = {b["path"] for c in all_claims() if (b := _read_json(c.build, None))}
-    for pdf in paths:
-        pdf = pdf.expanduser().resolve()
+    """Add earlier requests and claims to the list: PDFs this app made (form values and receipts are
+    read back) and forms filled in a PDF viewer. Folders are searched for PDFs."""
+    files = []
+    for path in paths:
+        path = path.expanduser().resolve()
+        files += sorted(path.rglob("*.pdf")) if path.is_dir() else [path]
+    # newest first: of two copies of the same request, the later one (e.g. the signed one) is kept
+    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    existing = all_missions()
+    known = {b["path"] for m in existing for p in (m.request, m.claim) if (b := _read_json(p.build_file, None))}
+    trips = {_trip_key(v) for m in existing if (v := m.request.values())}
+    added = []
+    for pdf in files:
         if str(pdf) in known:
-            print(f"  = {pdf.name}: already in the history")
+            print(f"  = {pdf.name}: already in the list")
             continue
         try:
-            values, receipts = F.read_back(pdf, TEMPLATE)
+            kind, values, receipts, filled_in_viewer = read_any(pdf)
         except Exception as e:
             print(f"  ✗ {pdf.name}: {e}")
             continue
-        claim = Claim.new(dt.datetime.fromtimestamp(pdf.stat().st_mtime))
-        claim.receipts.mkdir(parents=True)
+        if kind == "request":
+            if _trip_key(values) in trips:
+                print(f"  = {pdf.name}: same request as one already in the list")
+                continue
+            trips.add(_trip_key(values))
+        m = Mission.new(dt.datetime.fromtimestamp(pdf.stat().st_mtime))
+        p = m.part(kind)
+        m.dir.mkdir(parents=True)
         items = []
         for r in receipts:
-            att_id = uuid.uuid4().hex[:12]
-            (claim.receipts / att_id).write_bytes(r["data"])
-            items.append({"id": att_id, "name": r["name"], "kind": "pdf", "caption": "", "rotation": 0,
-                          "pages": r["pages"]})
-        claim.save_items(items)
-        _write_json(claim.draft, values)
-        _write_json(claim.build, {"path": str(pdf), "pages": F.pdf_page_count(pdf.read_bytes()),
-                                  "bytes": pdf.stat().st_size, "date": values.get(F.PLACE_DATE_FIELD, ""),
-                                  "built": _built_at(pdf)})
+            m.receipts.mkdir(exist_ok=True)
+            rid = uuid.uuid4().hex[:12]
+            (m.receipts / rid).write_bytes(r["data"])
+            items.append({"id": rid, "name": r["name"], "kind": "pdf", "caption": "", "rotation": 0, "pages": r["pages"]})
+        if items:
+            m.save_items(items)
+        _write_json(p.values_file, values)
+        _write_json(p.build_file, {"path": str(pdf), "pages": F.pdf_page_count(pdf.read_bytes()),
+                                   "bytes": pdf.stat().st_size, "date": values.get(p.spec.place_date_field, ""),
+                                   "built": _built_at(pdf), **({"source": True} if filled_in_viewer else {})})
         known.add(str(pdf))
-        print(f"  ✓ {pdf.name}: {values.get('Reiseziel') or '(no destination)'}, {len(items)} receipt(s)")
+        added.append(m)
+        what = "request" if kind == "request" else f"reimbursement, {len(items)} receipt(s)"
+        print(f"  ✓ {pdf.name}: {F.one_line(values.get('Reiseziel')) or '(no destination)'} ({what})")
+    link_missions(added)
+
+
+def _gap(r: Mission, c: Mission) -> int | None:
+    """Days between the start of official business in a request and in a claim."""
+    rv, cv = r.request.values() or {}, c.claim.values() or {}
+    a = [d for k in F.REQUEST.start_fields if (d := F.parse_date(rv.get(k)))]
+    b = [d for k in F.CLAIM.start_fields if (d := F.parse_date(cv.get(k)))]
+    return min((abs((x - y).days) for x in a for y in b), default=None)
+
+
+def link_missions(added: list[Mission]) -> None:
+    """Join each imported request with the claim of the same trip, or each imported claim with its
+    request: official business starting at most a week apart, closest first."""
+    new = {m.id for m in added}
+    missions = [m for m in all_missions() if m.has_content()]
+    requests = [m for m in missions if m.request.has_content() and not m.claim.has_content()]
+    claims = [m for m in missions if m.claim.has_content() and not m.request.has_content()]
+    pairs = sorted((gap, r.id, c.id) for r in requests for c in claims
+                   if (r.id in new or c.id in new) and (gap := _gap(r, c)) is not None and gap <= 7)
+    joined: set[str] = set()
+    for _, rid, cid in pairs:
+        if rid in joined or cid in joined:
+            continue
+        joined |= {rid, cid}
+        r, c = Mission(rid), Mission(cid)
+        for f in (r.request.values_file, r.request.build_file):
+            if f.exists():
+                f.replace(c.dir / f.name)
+        shutil.rmtree(r.dir, ignore_errors=True)
+        print(f"  ↔ {F.one_line((c.request.values() or {}).get('Reiseziel'))}: request joined with its reimbursement")
 
 
 # --------------------------------------------------------------------------- main
@@ -634,32 +703,38 @@ def open_browser(url: str) -> None:
         return
     link = html.escape(url)
     _write_private(OPENER, f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={link}">'
-                           f'<title>Travel expense claim</title><p><a href="{link}">Open the travel expense claim</a></p>')
+                           f'<title>Business trips</title><p><a href="{link}">Open the business trips</a></p>')
     webbrowser.open(OPENER.as_uri())
 
 
 def main() -> None:
-    global TEMPLATE, KEY
+    global KEY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--template", type=Path, default=TEMPLATE, help="the fillable MPI travel-expense form")
+    ap.add_argument("--template", type=Path, default=TEMPLATES["claim"],
+                    help="the fillable reimbursement form (Reisekostenabrechnung)")
+    ap.add_argument("--request-template", type=Path, default=TEMPLATES["request"],
+                    help="the fillable travel request form (Dienstreiseantrag)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
-    ap.add_argument("--import", dest="import_pdfs", nargs="+", type=Path, metavar="PDF",
-                    help="add PDFs made by this app to the history (form and receipts are read back), then exit")
+    ap.add_argument("--import", dest="import_pdfs", nargs="+", type=Path, metavar="PDF_OR_FOLDER",
+                    help="add earlier requests and claims to the list, then exit: PDFs made by this app "
+                         "and forms filled in a PDF viewer")
     args = ap.parse_args()
-    TEMPLATE = args.template.expanduser().resolve()
-    if not TEMPLATE.exists():
-        sys.exit(f"Form template not found: {TEMPLATE}")
+    for kind, path in (("claim", args.template), ("request", args.request_template)):
+        TEMPLATES[kind] = path.expanduser().resolve()
+        if not TEMPLATES[kind].exists():
+            sys.exit(f"Form template not found: {TEMPLATES[kind]}")
     make_private(DATA)
     make_private(OUTPUT)
-    migrate_legacy()
+    migrate()
     if args.import_pdfs:
         import_pdfs(args.import_pdfs)
         return
+    drop_empty_missions()
     KEY = load_key()
     port = _free_port(args.port)
     url = f"http://127.0.0.1:{port}/?key={KEY}"
-    print(f"\n  Travel expense claim → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n",
+    print(f"\n  Business trips → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n",
           flush=True)
     if not args.no_browser:
         threading.Timer(0.8, open_browser, args=(url,)).start()

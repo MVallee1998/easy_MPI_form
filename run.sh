@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the travel-expense claim app (creates the virtualenv on first run).
+# Start the business-trip app: travel requests and reimbursements (creates the virtualenv on first run).
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ ! -x .venv/bin/python ]; then

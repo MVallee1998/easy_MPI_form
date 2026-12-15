@@ -1,8 +1,10 @@
 # easy_MPI_form
 
-Fill in the MPI travel-expense form in your browser, sign it, add your receipts, and get
-**one PDF** to hand in: the filled and signed *Reimbursement of Travel Expenses* form
-(page 1), followed by every receipt.
+The two MPI forms of a business trip, filled in and signed in your browser:
+
+- **before the trip**, the *Application for Permission of a Business Trip* (Dienstreiseantrag);
+- **after the trip**, the *Reimbursement of Travel Expenses* (Reisekostenabrechnung), with
+  every receipt appended, so you hand in **one PDF**. It starts from what the request says.
 
 Runs on macOS and Linux. Everything stays on your computer.
 
@@ -30,25 +32,47 @@ The first start takes a minute: the app installs its libraries in its own folder
 not system-wide. Then it opens in your browser. Next time, just run `./run.sh` again, and
 press Ctrl+C in the terminal when you are done.
 
-To update, run `git pull` in the folder. Your claims and signature are kept.
+To update, run `git pull` in the folder. Your trips and signature are kept.
 
 ## Use
+
+The app opens on your **list of trips**, latest first: one row per trip, its request on the
+left and its reimbursement on the right.
+
+- **New trip request** (top left) opens an empty request, with your name already in.
+- Once a request exists, **Create the reimbursement form** appears next to it. The
+  reimbursement starts from the request: name, department, cost center, destination,
+  purpose, start and end of official business, and the answers about a private trip and
+  third-party funding. Check them, then add your journeys and costs.
+- A finished reimbursement shows a green **✓ Complete**. **Edit** reopens any form; making
+  its PDF again replaces the old one. **PDF** opens it.
+- **Reimbursement only** (top right) is for a trip whose request isn't in the list.
+
+Each form is made in a few steps:
 
 1. **Form & signature**: type straight into the form; changes are saved as you type.
    Click the signature line to sign with a pen tablet (pen pressure is used), a mouse or a
    touchpad, or upload a photo or scan of your signature (the paper background is removed).
-   Your signature is saved for later claims. Adjust its size with *Signature size − / +*
+   Your signature is saved for your next forms. Adjust its size with *Signature size − / +*
    below the form: the preview matches the PDF exactly. *Place, Date* gets today's date
    when the PDF is created.
-2. **Receipts**: add PDFs, photos (JPEG, PNG, HEIC from an iPhone…) or screenshots (paste
-   with Ctrl+V, or ⌘V on a Mac). Caption, rotate, reorder or remove them.
-3. **Create PDF**: the form is flattened (no editable fields left), signed, and followed by
-   the receipts, each with a bookmark. The PDF is saved in `output/`.
+2. **Receipts** (reimbursement only): add PDFs, photos (JPEG, PNG, HEIC from an iPhone…) or
+   screenshots (paste with Ctrl+V, or ⌘V on a Mac). Caption, rotate, reorder or remove them.
+3. **Create PDF**: the form is flattened (no editable fields left) and signed; a
+   reimbursement is followed by its receipts, each with a bookmark. The PDF is saved in
+   `output/`.
 
-**History** lists every claim: destination, purpose, travel dates, receipts, when its PDF
-was made and whether it changed since. **Edit** reopens a claim with its form and receipts;
-creating its PDF again replaces the old one. **New claim** starts an empty claim with your
-name, address and signature already in; the previous one stays in History.
+### Bring in your earlier forms
+
+```bash
+./run.sh --import ~/Documents/business-trips/
+```
+
+This adds the requests and reimbursements found in those folders (and their subfolders) to
+your list. It reads forms filled in a PDF viewer and PDFs made by this app, with their
+receipts. It can't read printed or scanned forms. A request and a reimbursement whose
+official business starts at most a week apart are put on the same row. Forms already in
+the list are skipped, so running it twice does no harm.
 
 ## Privacy
 
@@ -56,34 +80,38 @@ name, address and signature already in; the previous one stays in History.
   connections from your own machine (127.0.0.1).
 - **Only your browser can open it.** The link the app opens contains a private key
   (`…/?key=…`), which your browser then remembers. Other users of the same computer can
-  neither open your claims nor read the `data/` and `output/` folders. If the page says
+  neither open your forms nor read the `data/` and `output/` folders. If the page says
   *This page needs its key*, open the link printed in the terminal. Don't share that link.
 - **Your data stays out of git.** `data/` and `output/` are in `.gitignore`.
 
 | Path | What |
 |---|---|
 | `data/signature.png` | your saved signature (remove it from the signature dialog) |
-| `data/profile.json` | name, address, department, cost center and place, filled in on new claims |
-| `data/claims/<id>/` | one folder per claim: form values, receipts, where its PDF was saved |
+| `data/profile.json` | name, address, department, cost center and place, filled in on new forms |
+| `data/missions/<id>/` | one folder per trip: its request (`request.json`), its reimbursement (`draft.json`, `receipts/`), and where their PDFs were saved |
 | `data/key` | the private key of the link |
 | `output/` | the PDFs you created |
 
 ## Options
 
 ```bash
-./run.sh --port 9000          # another port (default 8765)
-./run.sh --no-browser         # only print the link
-./run.sh --template form.pdf  # another version of the form
-./run.sh --import output/*.pdf  # add PDFs made by this app to History (form and receipts are read back)
+./run.sh --port 9000                  # another port (default 8765)
+./run.sh --no-browser                 # only print the link
+./run.sh --request-template form.pdf  # another version of the request form
+./run.sh --template form.pdf          # another version of the reimbursement form
+./run.sh --import FOLDER_OR_PDF...    # add earlier forms to the list (see above)
 ```
 
-## When the form changes
+## When a form changes
 
-The app is made for the 2024 English form, `2024_Reisekostenabrechnung-englisch.pdf`
-(included). Its fields are read from the PDF, so a new version can be tried with
-`--template`. But some things are set at the top of `formpdf.py` and must be checked
-against a new form: the signature position, the date format, the No/Yes checkbox pairs and
-the names of the fields kept in your profile.
+The app is made for the English forms `2025-Dienstreiseantrag-englisch.pdf` (request) and
+`2024_Reisekostenabrechnung-englisch.pdf` (reimbursement), both included. Their fields are
+read from the PDF, so a new version can be tried with `--request-template` or `--template`.
+But each form is also described at the top of `formpdf.py` (`REQUEST` and `CLAIM`), and
+that description must be checked against a new version: the signature position, the
+checkbox pairs that exclude each other, the fields kept in your profile, the date fields.
+So must `claim_from_request`, which says which request fields go where on the
+reimbursement.
 
 ## Problems and ideas
 
@@ -92,5 +120,5 @@ The app is maintained by Mathieu Vallée. Please
 
 ## License
 
-The code is under the MIT license (see `LICENSE`). The form PDF belongs to the MPI
-administration and is included only so the app works.
+The code is under the MIT license (see `LICENSE`). The two form PDFs belong to the MPI
+administration and are included only so the app works.

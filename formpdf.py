@@ -1,4 +1,4 @@
-"""PDF side of the app: describe the form, fill + sign it, append receipts."""
+"""PDF side of the app: describe a form, fill + sign it, append receipts, read it back."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import html
 import io
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
@@ -19,31 +20,64 @@ try:  # iPhone photos
 except ImportError:
     pass
 
-FORM_PAGE = 0
-# Signature: free space above the dotted "Signature of applicant" line (clickable area in the UI),
-# the line itself, and its size at 100 %: an ink box of ~4 cm² (e.g. 4 × 1 cm for a long flat
-# signature, 1.7 × 1.3 cm for a compact one), never taller than 1.35 cm or wider than 6 cm.
-SIGNATURE_AREA = pymupdf.Rect(300, 733, 542, 779)
-SIGNATURE_LINE_Y = 775.9
-SIGNATURE_CENTER_X = 432  # a bit right of centre, clear of the "Signature of applicant" label
+FORM_PAGE = 0  # the page with the fields; the PDF made keeps only this page of the form
+# Signature size at 100 %: an ink box of ~4 cm² (e.g. 4 × 1 cm for a long flat signature,
+# 1.7 × 1.3 cm for a compact one), never taller than 1.35 cm or wider than 6 cm.
 SIGNATURE_INK_AREA = 3200  # pt²
 SIGNATURE_MAX_W, SIGNATURE_MAX_H = 170, 38  # pt, at 100 %
 SIGNATURE_SCALES = (0.5, 1.5)  # allowed range for the size control
-PLACE_DATE_FIELD = "Ort, Datum - U"
 DATE_FORMAT = "%d-%m-%Y"
-PERSONAL_FIELDS = ("Name, Vorname", "Wohnort", "Abteilung", "Kostenstelle")
-# Checkbox pairs that exclude each other: breakfast included/not, then No/Yes of questions 1-7.
-EXCLUSIVE_PAIRS = [
-    ("Check 07", "Check 08"),
-    ("Check 09", "Check 10"),
-    ("Check 11", "Check 12"),
-    ("Check 13", "Check 14"),
-    ("Check 15", "Check 16"),
-    ("Check 17", "Check 18"),
-    ("Check 19", "Check 20"),
-    ("Check 21", "Check 22"),
-]
-DEFAULT_NO_ANSWERS = [no for no, _ in EXCLUSIVE_PAIRS[1:]]
+SHORT_DATE = "%d.%m.%y"  # for the narrow date columns of the reimbursement form
+
+
+@dataclass(frozen=True)
+class FormSpec:
+    """What the app must know about a form beyond its fields, which are read from the PDF itself."""
+
+    title: str  # title of the PDF made, and its first bookmark
+    file_prefix: str  # default name of the PDF made: <prefix>_<date>_<destination>.pdf
+    # free space above the applicant's signature line (clickable in the UI), the line, and where to centre
+    signature_area: pymupdf.Rect
+    signature_line_y: float
+    signature_center_x: float
+    personal_fields: tuple  # kept in the profile and filled in on new forms
+    exclusive_pairs: tuple  # checkboxes that exclude each other
+    default_checked: tuple = ()  # boxes ticked on a new form
+    span_fields: tuple = ()  # dates of the trip, in order: the first and last filled in are shown
+    start_fields: tuple = ()  # where the start of the trip's official business is, best first
+    place_date_field: str = "Ort, Datum - U"  # gets today's date when the PDF is made
+
+
+_CLAIM_PAIRS = (  # breakfast included/not, then No/Yes of questions 1-7
+    ("Check 07", "Check 08"), ("Check 09", "Check 10"), ("Check 11", "Check 12"), ("Check 13", "Check 14"),
+    ("Check 15", "Check 16"), ("Check 17", "Check 18"), ("Check 19", "Check 20"), ("Check 21", "Check 22"),
+)
+CLAIM = FormSpec(  # 2024_Reisekostenabrechnung-englisch.pdf, after the trip
+    title="Reimbursement of travel expenses",
+    file_prefix="Reisekosten",
+    signature_area=pymupdf.Rect(300, 733, 542, 779),  # above the dotted "Signature of applicant" line
+    signature_line_y=775.9,
+    signature_center_x=432,  # a bit right of centre, clear of the label
+    personal_fields=("Name, Vorname", "Wohnort", "Abteilung", "Kostenstelle"),
+    exclusive_pairs=_CLAIM_PAIRS,
+    default_checked=tuple(no for no, _ in _CLAIM_PAIRS[1:]),  # "No" to questions 1-7
+    span_fields=tuple(f"{i} - Datum" for i in range(1, 6)),
+    start_fields=("1 - Dienstgeschäft Beginn Datum", "1 - Datum"),
+)
+REQUEST = FormSpec(  # 2025-Dienstreiseantrag-englisch.pdf, before the trip
+    title="Application for permission of a business trip",
+    file_prefix="Dienstreiseantrag",
+    signature_area=pymupdf.Rect(178, 739, 322, 771.5),  # between "Place, date" and the box's right edge
+    signature_line_y=768.5,
+    signature_center_x=222,  # above the "(Signature Applicant)" label
+    personal_fields=("Name, Vorname", "Abteilung", "Kostenstelle"),
+    # BahnCard yes/no, Jobticket yes/no, private car to the station / the entire way, accommodation yes/no
+    exclusive_pairs=(("Check 03", "Check 04"), ("Check 08", "Check 09"), ("Check 11", "Check 12"),
+                     ("Check 14", "Check 15-1")),
+    span_fields=("am/vom", "bis"),
+    start_fields=("Datum & Uhrzeit - Anfang", "am/vom"),
+)
+FORMS = {"request": REQUEST, "claim": CLAIM}
 
 IMAGE_MAX_PX = 2200  # long side of photos embedded in the output
 PAGE_MARGIN = 28  # ~1 cm
@@ -66,15 +100,59 @@ def place_from(value: str) -> str:
     return value.split(",", 1)[0].strip() if "," in value else ""
 
 
+_DATE = re.compile(r"(?<!\d)(\d{1,2})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{4}|\d{2})(?!\d)")
+_TIME = re.compile(r"(?<!\d)(\d{1,2})\s*[:h]\s*(\d{2})(?!\d)")
+
+
+def parse_date(text) -> dt.date | None:
+    """The first day-month-year date in a field as people type it: 9/11/26, 09.11.2026, 04-01-2027 8:00…"""
+    m = _DATE.search(str(text or ""))
+    if not m:
+        return None
+    day, month, year = map(int, m.groups())
+    try:
+        return dt.date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
+
+
+def parse_time(text) -> str:
+    m = _TIME.search(_DATE.sub(" ", str(text or "")))
+    return f"{int(m[1])}:{m[2]}" if m else ""
+
+
+def one_line(text) -> str:
+    return " ".join(str(text or "").split())
+
+
+def claim_from_request(req: dict) -> dict:
+    """What the reimbursement form can take from the trip's request: who, where, why, when the official
+    business started and ended, and the answers to question 1 (private trip) and 2 (third-party benefits)."""
+    v = {k: one_line(req.get(k)) for k in ("Name, Vorname", "Abteilung", "Kostenstelle", "Reiseziel", "Reisezweck")}
+    v = {k: x for k, x in v.items() if x}
+    for end, field in (("Beginn", "Datum & Uhrzeit - Anfang"), ("Ende", "Datum & Uhrzeit - Ende")):
+        if day := parse_date(req.get(field)):
+            v[f"1 - Dienstgeschäft {end} Datum"] = day.strftime(SHORT_DATE)
+        if time := parse_time(req.get(field)):
+            v[f"1 - Dienstgeschäft {end} Uhrzeit"] = time
+    if req.get("Check 01"):  # the business trip is combined with a private trip
+        v.update({"Check 09": False, "Check 10": True})
+        span = " – ".join(x for x in (one_line(req.get("DR von")), one_line(req.get("DR bis"))) if x)
+        v["1. Zusatz"] = f"Private trip {span}" if span else ""
+    if req.get("Check 15-2"):  # travel or accommodation paid by a third party
+        v.update({"Check 11": False, "Check 12": True})
+    return v
+
+
 # --------------------------------------------------------------------------- form
 
 
-def describe_form(template: Path) -> dict:
-    """Widget geometry (in % of the page) and current values, for the web UI."""
+def describe_form(template: Path, spec: FormSpec) -> dict:
+    """Widget geometry (in % of the page), for the web UI."""
     with pymupdf.open(template) as doc:
         page = doc[FORM_PAGE]
         W, H = page.rect.width, page.rect.height
-        fields, values = [], {}
+        fields = []
         for w in page.widgets():
             if w.field_type not in (_TEXT, _CHECK, _COMBO):
                 continue
@@ -90,22 +168,18 @@ def describe_form(template: Path) -> dict:
             }
             if w.field_type == _CHECK:
                 f["type"] = "checkbox"
-                values[w.field_name] = w.field_value not in ("", "Off", False, None)
             elif w.field_type == _COMBO:
                 f["type"] = "combobox"
                 f["choices"] = list(w.choice_values or [])
-                values[w.field_name] = w.field_value or (f["choices"] or [""])[0]
             else:
                 f["type"] = "text"
                 f["multiline"] = bool(w.field_flags & _MULTILINE)
-                values[w.field_name] = w.field_value or ""
             fields.append(f)
         return {
             "pageWidthPt": W,
             "pageHeightPt": H,
             "fields": fields,
-            "templateValues": values,
-            "signatureBox": rect_pct(SIGNATURE_AREA, page.rect),
+            "signatureBox": rect_pct(spec.signature_area, page.rect),
         }
 
 
@@ -122,8 +196,8 @@ def clamp_scale(scale) -> float:
     return round(min(max(scale, SIGNATURE_SCALES[0]), SIGNATURE_SCALES[1]), 2)
 
 
-def signature_rect(png: bytes, scale: float = 1.0) -> pymupdf.Rect:
-    """Real-world size for the (tightly cropped) signature, sitting on the dotted line."""
+def signature_rect(png: bytes, spec: FormSpec, scale: float = 1.0) -> pymupdf.Rect:
+    """Real-world size for the (tightly cropped) signature, sitting on the form's signature line."""
     with Image.open(io.BytesIO(png)) as im:
         w, h = im.size
     aspect = w / h
@@ -133,18 +207,19 @@ def signature_rect(png: bytes, scale: float = 1.0) -> pymupdf.Rect:
     s = clamp_scale(scale)
     sw, sh = sw * s, sh * s
     # never leave the free space above the line
-    k = min(1.0, SIGNATURE_AREA.width / sw, (SIGNATURE_LINE_Y + 3 - SIGNATURE_AREA.y0) / sh)
+    area, line_y = spec.signature_area, spec.signature_line_y
+    k = min(1.0, area.width / sw, (line_y + 3 - area.y0) / sh)
     sw, sh = sw * k, sh * k
-    bottom = SIGNATURE_LINE_Y + min(3, sh * 0.1)  # tails cross the line a little, as with a pen
-    x0 = min(max(SIGNATURE_CENTER_X - sw / 2, SIGNATURE_AREA.x0), SIGNATURE_AREA.x1 - sw)
+    bottom = line_y + min(3, sh * 0.1)  # tails cross the line a little, as with a pen
+    x0 = min(max(spec.signature_center_x - sw / 2, area.x0), area.x1 - sw)
     return pymupdf.Rect(x0, bottom - sh, x0 + sw, bottom)
 
 
-def blank_values(form: dict) -> dict:
+def blank_values(form: dict, spec: FormSpec) -> dict:
     vals = {}
     for f in form["fields"]:
         if f["type"] == "checkbox":
-            vals[f["name"]] = f["name"] in DEFAULT_NO_ANSWERS
+            vals[f["name"]] = f["name"] in spec.default_checked
         elif f["type"] == "combobox":
             vals[f["name"]] = (f["choices"] or [""])[0]
         else:
@@ -177,7 +252,8 @@ def _fit_fontsize(w: pymupdf.Widget, text: str) -> float:
     return round(max(4, min(cap, by_height, by_width)), 2)
 
 
-def fill_form(template: Path, values: dict, signature_png: bytes | None, signature_scale: float = 1.0) -> pymupdf.Document:
+def fill_form(template: Path, spec: FormSpec, values: dict, signature_png: bytes | None,
+              signature_scale: float = 1.0) -> pymupdf.Document:
     """Return a one-page document: the filled, signed and flattened form."""
     doc = pymupdf.open(template)
     page = doc[FORM_PAGE]
@@ -203,7 +279,8 @@ def fill_form(template: Path, values: dict, signature_png: bytes | None, signatu
             continue
         w.update()
     if signature_png:
-        page.insert_image(signature_rect(signature_png, signature_scale), stream=signature_png, keep_proportion=True)
+        page.insert_image(signature_rect(signature_png, spec, signature_scale), stream=signature_png,
+                          keep_proportion=True)
     doc.select([FORM_PAGE])
     doc.bake()  # fields become plain page content: looks identical in every viewer, can't be altered
     return doc
@@ -378,14 +455,15 @@ def thumbnail(data: bytes, kind: str, rotation: int, width: int = 320) -> bytes:
 # --------------------------------------------------------------------------- compile
 
 
-def build(template: Path, values: dict, signature_png: bytes | None, attachments: list[dict], out_path: Path,
-          signature_scale: float = 1.0) -> dict:
+def build(template: Path, spec: FormSpec, values: dict, signature_png: bytes | None, attachments: list[dict],
+          out_path: Path, signature_scale: float = 1.0) -> dict:
     """attachments: [{"data": bytes, "kind": "pdf"|"image", "rotation": int, "caption": str, "name": str}]"""
     values = dict(values)
-    values[PLACE_DATE_FIELD] = place_and_date(place_from(values.get(PLACE_DATE_FIELD, "")))
+    place_date = spec.place_date_field
+    values[place_date] = place_and_date(place_from(values.get(place_date, "")))
 
-    doc = fill_form(template, values, signature_png, signature_scale)
-    toc = [[1, "Reimbursement of travel expenses", 1]]
+    doc = fill_form(template, spec, values, signature_png, signature_scale)
+    toc = [[1, spec.title, 1]]
     for i, att in enumerate(attachments, 1):
         label = att.get("caption") or Path(att.get("name", "")).stem or f"Receipt {i}"
         start = doc.page_count + 1
@@ -398,7 +476,7 @@ def build(template: Path, values: dict, signature_png: bytes | None, attachments
 
     name = values.get("Name, Vorname", "").strip()
     doc.set_metadata({
-        "title": " – ".join(x for x in ("Reimbursement of travel expenses", name, values.get("Reiseziel", "").strip()) if x),
+        "title": " – ".join(x for x in (spec.title, name, one_line(values.get("Reiseziel"))) if x),
         "author": name,
         "creator": "easy_MPI_form",
         "producer": f"PyMuPDF {pymupdf.VersionBind}",
@@ -409,10 +487,31 @@ def build(template: Path, values: dict, signature_png: bytes | None, attachments
     pages = doc.page_count
     doc.close()
     tmp.replace(out_path)
-    return {"path": str(out_path), "pages": pages, "bytes": out_path.stat().st_size, "date": values[PLACE_DATE_FIELD]}
+    return {"path": str(out_path), "pages": pages, "bytes": out_path.stat().st_size, "date": values[place_date]}
 
 
 # --------------------------------------------------------------------------- read back
+
+
+def made_by_app(pdf: Path) -> str | None:
+    """'request' or 'claim' for a PDF that build() made (its title starts with the form's title), else None."""
+    with pymupdf.open(pdf) as doc:
+        meta = doc.metadata or {}
+    if meta.get("creator") != "easy_MPI_form":
+        return None
+    return next((kind for kind, spec in FORMS.items() if (meta.get("title") or "").startswith(spec.title)), None)
+
+
+def read_fields(pdf: Path) -> dict:
+    """The values of a form filled in a PDF viewer (its fields are still there); {} if it has none."""
+    values = {}
+    with pymupdf.open(pdf) as doc:
+        for w in doc[FORM_PAGE].widgets():
+            if w.field_type == _CHECK:
+                values[w.field_name] = w.field_value not in ("", "Off", False, None)
+            elif w.field_type in (_TEXT, _COMBO):
+                values[w.field_name] = w.field_value or ""
+    return values
 
 
 def read_back(pdf: Path, template: Path) -> tuple[dict, list[dict]]:
@@ -423,8 +522,6 @@ def read_back(pdf: Path, template: Path) -> tuple[dict, list[dict]]:
     Returns (values, [{"name", "data": PDF bytes, "pages"}]).
     """
     with pymupdf.open(pdf) as doc:
-        if doc.metadata.get("creator") != "easy_MPI_form":
-            raise ValueError("not a PDF made by easy_MPI_form")
         page = doc[FORM_PAGE]
         drawn = []  # (rect, text) of each line the fields drew
         for block in page.get_text("dict")["blocks"]:
