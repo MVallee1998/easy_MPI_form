@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import hmac
+import html
 import io
 import json
+import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -21,7 +26,7 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from flask import Flask, abort, jsonify, redirect, request, send_file, send_from_directory
 
 import formpdf as F
 
@@ -33,17 +38,49 @@ LEGACY_WORK = DATA / "current"  # where earlier versions kept their single claim
 OUTPUT = ROOT / "output"
 PROFILE = DATA / "profile.json"
 SIGNATURE = DATA / "signature.png"
+KEY_FILE = DATA / "key"  # secret in the link the app opens; the browser then keeps it in a cookie
+OPENER = DATA / "open.html"  # Linux: the browser is given this file, which redirects to the link
+# 127.0.0.1 cookies are shared by all ports, so each install gets its own cookie name
+COOKIE = "easy_mpi_form_" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]
 CLIENT_HEADER = ("X-Requested-With", "easy-mpi-form")
 CLAIM_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
 TEMPLATE: Path = ROOT / "2024_Reisekostenabrechnung-englisch.pdf"
+KEY = ""  # set in main()
 _form_cache: dict = {}
 _lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- storage helpers
+
+
+def make_private(folder: Path) -> None:
+    """Only the owner may enter it: on a shared computer, other users can't read claims or PDFs."""
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.chmod(0o700)
+    except OSError as e:  # e.g. a network drive without Unix permissions
+        print(f"  ! Could not make {folder} private: {e}", file=sys.stderr)
+
+
+def _write_private(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def load_key() -> str:
+    """The secret kept between runs, so open tabs and the browser's cookie stay valid after a restart."""
+    try:
+        key = KEY_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        key = ""
+    if len(key) < 32:
+        key = secrets.token_urlsafe(32)
+        _write_private(KEY_FILE, key)
+    return key
 
 
 def _read_json(path: Path, default):
@@ -220,12 +257,34 @@ def public(item: dict) -> dict:
 # --------------------------------------------------------------------------- request guard
 
 
+LOCKED_PAGE = """<!doctype html><meta charset="utf-8"><title>Travel expense claim</title>
+<p style="font:16px/1.5 sans-serif;max-width:34em;margin:4em auto">This page needs its key.
+Open the link printed in the terminal where <code>./run.sh</code> is running
+(it ends in <code>?key=…</code>).</p>"""
+
+
+def _is_key(value: str | None) -> bool:
+    return bool(value) and hmac.compare_digest(value.encode(), KEY.encode())
+
+
 @app.before_request
 def guard():
-    # Only answer to localhost (blocks DNS rebinding) and require our header on writes (blocks CSRF).
+    # Only answer to localhost (blocks DNS rebinding).
     host = (request.host or "").rsplit(":", 1)[0]
     if host not in ("127.0.0.1", "localhost"):
         abort(403)
+    # Only answer to the browser holding the key: 127.0.0.1 is open to every user of this computer.
+    if request.path == "/" and "key" in request.args:  # the link the app opened
+        if not _is_key(request.args["key"]):
+            return LOCKED_PAGE, 403
+        resp = redirect("/", 303)  # takes the key out of the address bar
+        resp.set_cookie(COOKIE, KEY, max_age=365 * 24 * 3600, httponly=True, samesite="Lax")
+        return resp
+    if not _is_key(request.cookies.get(COOKIE)):
+        if request.path.startswith("/api/"):
+            return jsonify(error="No key: reopen the app with the link printed in the terminal."), 403
+        return LOCKED_PAGE, 403
+    # Require our header on writes (blocks CSRF).
     if request.method not in ("GET", "HEAD") and request.headers.get(CLIENT_HEADER[0]) != CLIENT_HEADER[1]:
         abort(403)
 
@@ -566,8 +625,21 @@ def _free_port(preferred: int) -> int:
     raise RuntimeError("no free port")
 
 
+def open_browser(url: str) -> None:
+    """On Linux, a browser started as `xdg-open URL` shows the URL, key included, to every user of the
+    computer (ps). So the browser gets a private file that redirects to it. macOS passes the URL
+    through osascript's input, out of sight."""
+    if sys.platform == "darwin":
+        webbrowser.open(url)
+        return
+    link = html.escape(url)
+    _write_private(OPENER, f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={link}">'
+                           f'<title>Travel expense claim</title><p><a href="{link}">Open the travel expense claim</a></p>')
+    webbrowser.open(OPENER.as_uri())
+
+
 def main() -> None:
-    global TEMPLATE
+    global TEMPLATE, KEY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--template", type=Path, default=TEMPLATE, help="the fillable MPI travel-expense form")
     ap.add_argument("--port", type=int, default=8765)
@@ -578,15 +650,19 @@ def main() -> None:
     TEMPLATE = args.template.expanduser().resolve()
     if not TEMPLATE.exists():
         sys.exit(f"Form template not found: {TEMPLATE}")
+    make_private(DATA)
+    make_private(OUTPUT)
     migrate_legacy()
     if args.import_pdfs:
         import_pdfs(args.import_pdfs)
         return
+    KEY = load_key()
     port = _free_port(args.port)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"\n  Travel expense claim → {url}\n  (Ctrl+C to quit)\n", flush=True)
+    url = f"http://127.0.0.1:{port}/?key={KEY}"
+    print(f"\n  Travel expense claim → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n",
+          flush=True)
     if not args.no_browser:
-        threading.Timer(0.8, webbrowser.open, args=(url,)).start()
+        threading.Timer(0.8, open_browser, args=(url,)).start()
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
 
 
