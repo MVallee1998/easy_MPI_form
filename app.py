@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent
 APP_NAME = "easy_MPI_form"
 # Personal data and PDFs are kept outside the app's folder, so copying or zipping the folder never
 # hands them over. Where exactly is set in set_dirs(), from main().
-DATA = OUTPUT = MISSIONS = PROFILE = SIGNATURE = KEY_FILE = OPENER = Path()
+DATA = OUTPUT = MISSIONS = PROFILE = SIGNATURE = KEY_FILE = OPENER = FORMS_DIR = Path()
 COOKIE = ""
 CLIENT_HEADER = ("X-Requested-With", "easy-mpi-form")
 MISSION_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")  # creation time + random suffix
@@ -44,10 +44,7 @@ PART_FILES = {"request": ("request.json", "request_build.json"), "claim": ("draf
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
-TEMPLATES = {  # the blank fillable forms
-    "request": ROOT / "2025-Dienstreiseantrag-englisch.pdf",
-    "claim": ROOT / "2024_Reisekostenabrechnung-englisch.pdf",
-}
+TEMPLATES: dict = {}  # form kind -> the blank fillable form, which each person adds once (see setup)
 KEY = ""  # set in main()
 _forms: dict = {}  # form kind -> its fields, see F.describe_form
 _backgrounds: dict = {}  # form kind -> PNG of the empty form
@@ -77,12 +74,16 @@ def default_output_dir() -> Path:
 
 
 def set_dirs(data: Path, output: Path) -> None:
-    global DATA, OUTPUT, MISSIONS, PROFILE, SIGNATURE, KEY_FILE, OPENER, COOKIE
+    global DATA, OUTPUT, MISSIONS, PROFILE, SIGNATURE, KEY_FILE, OPENER, FORMS_DIR, COOKIE
     DATA, OUTPUT = data, output
     MISSIONS = DATA / "missions"  # one folder per business trip, see Mission
     PROFILE = DATA / "profile.json"  # name, address… and the signature size, kept between trips
     SIGNATURE = DATA / "signature.png"
     KEY_FILE = DATA / "key"  # secret in the link the app opens; the browser then keeps it in a cookie
+    # The blank forms. They belong to the MPI's administration, so they aren't in the app: each person
+    # downloads them from MAX and adds them on the setup page.
+    FORMS_DIR = DATA / "forms"
+    TEMPLATES.update({kind: FORMS_DIR / f"{kind}.pdf" for kind in F.FORMS})
     # Linux: the browser is given this file, which redirects to the link. It's not in DATA, as browsers
     # installed as snaps (Ubuntu) can't read hidden folders like ~/.local.
     OPENER = OUTPUT / ".open.html"
@@ -129,6 +130,26 @@ def _write_json(path: Path, obj) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
+
+
+_fingerprints: dict = {}  # form kind -> (size and time of its file, whether it's the right version)
+
+
+def form_ok(kind: str) -> bool:
+    """Is this blank form there, and the version the app is made for? An update of the app for a new
+    version of a form makes everyone add the new form."""
+    try:
+        st = TEMPLATES[kind].stat()
+    except FileNotFoundError:
+        return False
+    stamp = (st.st_size, st.st_mtime_ns)
+    if _fingerprints.get(kind, (None,))[0] != stamp:
+        _fingerprints[kind] = (stamp, F.is_version(TEMPLATES[kind], F.FORMS[kind]))
+    return _fingerprints[kind][1]
+
+
+def forms_ready() -> bool:
+    return all(form_ok(kind) for kind in F.FORMS)
 
 
 def form(kind: str) -> dict:
@@ -321,6 +342,48 @@ def guard():
     # Require our header on writes (blocks CSRF).
     if request.method not in ("GET", "HEAD") and request.headers.get(CLIENT_HEADER[0]) != CLIENT_HEADER[1]:
         abort(403)
+    if request.path.startswith("/api/") and request.path != "/api/setup" and not forms_ready():
+        return jsonify(error="First add the two blank forms.", setup=True), 409
+
+
+# --------------------------------------------------------------------------- routes: the blank forms
+
+
+def setup_state() -> dict:
+    return {"ready": forms_ready(),
+            "forms": [{"kind": kind, "title": spec.title, "file": spec.download_name, "ok": form_ok(kind)}
+                      for kind, spec in F.FORMS.items()]}
+
+
+@app.get("/api/setup")
+def get_setup():
+    return jsonify(setup_state())
+
+
+@app.post("/api/setup")
+def add_forms():
+    """The blank forms, downloaded from MAX: recognised by their heading and fields, emptied if filled in."""
+    results = []
+    for f in request.files.getlist("file"):
+        name = f.filename or "PDF"
+        try:
+            kind, blank, emptied = F.check_form(f.read())
+        except ValueError as e:
+            results.append({"name": name, "ok": False, "message": str(e)})
+            continue
+        with _lock:
+            make_private(FORMS_DIR)
+            tmp = TEMPLATES[kind].with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(blank)
+            tmp.replace(TEMPLATES[kind])
+            _forms.pop(kind, None)
+            _backgrounds.pop(kind, None)
+        note = f" (the {emptied} filled-in fields were emptied)" if emptied else ""
+        results.append({"name": name, "ok": True, "kind": kind,
+                        "message": f"{F.FORMS[kind].title}: added{note}."})
+    return jsonify(results=results, **setup_state())
 
 
 # --------------------------------------------------------------------------- routes: page + list of trips
@@ -765,10 +828,6 @@ def open_browser(url: str) -> None:
 def main() -> None:
     global KEY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--template", type=Path, default=TEMPLATES["claim"],
-                    help="the fillable reimbursement form (Reisekostenabrechnung)")
-    ap.add_argument("--request-template", type=Path, default=TEMPLATES["request"],
-                    help="the fillable travel request form (Dienstreiseantrag)")
     ap.add_argument("--data", type=Path, help=f"where your signature, profile and trips are kept "
                                               f"(default: {default_data_dir()})")
     ap.add_argument("--output", type=Path, help="where the PDFs go (default: the folder 'MPI business trips' "
@@ -779,10 +838,6 @@ def main() -> None:
                     help="add earlier requests and claims to the list, then exit: PDFs made by this app "
                          "and forms filled in a PDF viewer")
     args = ap.parse_args()
-    for kind, path in (("claim", args.template), ("request", args.request_template)):
-        TEMPLATES[kind] = path.expanduser().resolve()
-        if not TEMPLATES[kind].exists():
-            sys.exit(f"Form template not found: {TEMPLATES[kind]}")
     set_dirs((args.data or default_data_dir()).expanduser().resolve(),
              (args.output or default_output_dir()).expanduser().resolve())
     if args.data is None and args.output is None:
@@ -791,14 +846,19 @@ def main() -> None:
     make_private(OUTPUT)
     migrate()
     if args.import_pdfs:
+        if not forms_ready():
+            sys.exit("First start the app (./run.sh) and add the two blank forms, then import.")
         import_pdfs(args.import_pdfs)
         return
-    drop_empty_missions()
+    if forms_ready():
+        drop_empty_missions()
     KEY = load_key()
     port = _free_port(args.port)
     url = f"http://127.0.0.1:{port}/?key={KEY}"
     print(f"\n  Business trips → {url}\n  (this link holds your private key: don't share it; Ctrl+C to quit)\n"
           f"  Your PDFs are saved in {OUTPUT}\n", flush=True)
+    if not forms_ready():
+        print("  First, add the two blank forms from MAX: the page that opens tells you how.\n", flush=True)
     if not args.no_browser:
         threading.Timer(0.8, open_browser, args=(url,)).start()
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)

@@ -259,6 +259,16 @@ dialog::backdrop { background: rgba(20,24,40,.45); }
 }
 .draftline { color: var(--warn); }
 .mempty { grid-column: 1 / -1; }
+
+/* setup: the two blank forms */
+.setup { max-width: 640px; margin: 0 auto; }
+.setup h2 { margin: 0 0 8px; font-size: 20px; }
+.setup p { margin: 0 0 16px; }
+.setup .checklist { margin: 0 0 16px; }
+.checklist li.todo::before { content: "○"; color: var(--muted); }
+.checklist .file { color: var(--muted); font-size: 13px; }
+.setup-msgs { margin-top: 14px; }
+.setup-msgs:empty { display: none; }
 @media (max-width: 640px) {
   .missions { grid-template-columns: 1fr; }
   .mhead:nth-child(2) { display: none; }

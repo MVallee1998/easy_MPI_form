@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import io
 import math
@@ -46,6 +47,11 @@ class FormSpec:
     span_fields: tuple = ()  # dates of the trip, in order: the first and last filled in are shown
     start_fields: tuple = ()  # where the start of the trip's official business is, best first
     place_date_field: str = "Ort, Datum - U"  # gets today's date when the PDF is made
+    # The blank form, which everyone downloads from MAX (the MPI MiS intranet): its file name there, and
+    # the fingerprint of its fields (fields_fingerprint). The app takes only this version of the form,
+    # as the positions above and the field names used in the code belong to it.
+    download_name: str = ""
+    fields_sha: str = ""
 
 
 _CLAIM_PAIRS = (  # breakfast included/not, then No/Yes of questions 1-7
@@ -63,6 +69,8 @@ CLAIM = FormSpec(  # 2024_Reisekostenabrechnung-englisch.pdf, after the trip
     default_checked=tuple(no for no, _ in _CLAIM_PAIRS[1:]),  # "No" to questions 1-7
     span_fields=tuple(f"{i} - Datum" for i in range(1, 6)),
     start_fields=("1 - Dienstgeschäft Beginn Datum", "1 - Datum"),
+    download_name="2024_Reisekostenabrechnung-englisch.pdf",
+    fields_sha="4d46b623c5d77ff2",
 )
 REQUEST = FormSpec(  # 2025-Dienstreiseantrag-englisch.pdf, before the trip
     title="Application for permission of a business trip",
@@ -76,6 +84,8 @@ REQUEST = FormSpec(  # 2025-Dienstreiseantrag-englisch.pdf, before the trip
                      ("Check 14", "Check 15-1")),
     span_fields=("am/vom", "bis"),
     start_fields=("Datum & Uhrzeit - Anfang", "am/vom"),
+    download_name="2025-Dienstreiseantrag-englisch.pdf",
+    fields_sha="0d6fdf7aa156055c",
 )
 FORMS = {"request": REQUEST, "claim": CLAIM}
 
@@ -284,6 +294,107 @@ def fill_form(template: Path, spec: FormSpec, values: dict, signature_png: bytes
     doc.select([FORM_PAGE])
     doc.bake()  # fields become plain page content: looks identical in every viewer, can't be altered
     return doc
+
+
+# --------------------------------------------------------------------------- the blank forms
+
+
+def fields_fingerprint(names) -> str:
+    """Tells versions of a form apart: a new version renames, adds or drops fields."""
+    return hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()[:16]
+
+
+def _field_names(page: pymupdf.Page) -> set:
+    return {w.field_name for w in page.widgets() if w.field_type in (_TEXT, _CHECK, _COMBO)}
+
+
+def fingerprint_of(pdf: Path) -> str:
+    """The fields_sha of a form's PDF: to put in its FormSpec when the app is updated for a new version."""
+    with pymupdf.open(pdf) as doc:
+        return fields_fingerprint(_field_names(doc[FORM_PAGE]))
+
+
+def is_version(pdf: Path, spec: FormSpec) -> bool:
+    """Is this PDF the version of the form that the app is made for?"""
+    try:
+        return fingerprint_of(pdf) == spec.fields_sha
+    except Exception:  # damaged or not a PDF
+        return False
+
+
+def _empty_fields(doc: pymupdf.Document) -> int:
+    """Clears what was filled in with a PDF viewer: field values, and notes or drawings on the pages.
+    Returns how many there were."""
+    n = 0
+    for page in doc:
+        notes = list(page.annots())  # not the fields: annots() leaves them out
+        for a in notes:
+            page.delete_annot(a)
+        n += len(notes)
+        for w in page.widgets():
+            if w.field_type == _CHECK and w.field_value not in (False, "Off", "", None):
+                doc.xref_set_key(w.xref, "AS", "/Off")
+                doc.xref_set_key(w.xref, "V", "/Off")
+            elif w.field_type == _TEXT and w.field_value:
+                doc.xref_set_key(w.xref, "V", "()")
+                doc.xref_set_key(w.xref, "AP", "null")  # its drawn text
+            elif w.field_type == _COMBO and w.choice_values and w.field_value != w.choice_values[0]:
+                w.field_value = w.choice_values[0]
+                w.update()
+            else:
+                continue
+            n += 1
+    return n
+
+
+def _written_on(page: pymupdf.Page, spec: FormSpec) -> bool:
+    """Is something written into the page itself, where a blank form has nothing: a signature or text
+    that a PDF viewer flattened into the page, which emptying the fields can't remove?"""
+    boxes = [w.rect for w in page.widgets() if w.field_type == _TEXT] + [spec.signature_area]
+    if any(any(box.contains((pymupdf.Rect(word[:4]).tl + pymupdf.Rect(word[:4]).br) * 0.5) for box in boxes)
+           for word in page.get_text("words")):
+        return True
+    # strokes of a signature; the form's own signature line is flat (no height), so it doesn't count
+    if any(spec.signature_area.contains(d["rect"]) and not d["rect"].is_empty for d in page.get_drawings()):
+        return True
+    return any(spec.signature_area.contains(r) for img in page.get_images() for r in page.get_image_rects(img[0]))
+
+
+def check_form(data: bytes) -> tuple[str, bytes, int]:
+    """For a PDF added as one of the blank forms: (its kind, the blank form, how many filled-in fields
+    were emptied). A form already filled in is fine: it is emptied. Raises ValueError, with a message
+    for the person, when it isn't the version of a form this app is made for."""
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        raise ValueError("This isn't a PDF.") from None
+    with doc:
+        if doc.needs_pass:
+            raise ValueError("This PDF is password-protected.")
+        if doc.page_count <= FORM_PAGE:
+            raise ValueError("This PDF is empty.")
+        page = doc[FORM_PAGE]
+        heading = " ".join(page.get_text().split()).lower()
+        kind = next((k for k, spec in FORMS.items() if spec.title.lower() in heading), None)
+        if kind is None:
+            raise ValueError("This isn't one of the two forms: the English travel request "
+                             "or reimbursement form.")
+        spec = FORMS[kind]
+        names = _field_names(page)
+        if not names:
+            raise ValueError(f"This copy of “{spec.title}” has no fields to fill in (printed, scanned or "
+                             f"made by this app). Download the fillable form from MAX: {spec.download_name}")
+        if fields_fingerprint(names) != spec.fields_sha:
+            raise ValueError(f"This is another version of “{spec.title}” than the one this app is made for "
+                             f"({spec.download_name}). If MAX now has a new version, tell the app's maintainer.")
+        emptied = _empty_fields(doc)
+        if _written_on(page, spec):
+            raise ValueError(f"In this copy of “{spec.title}”, a signature or text was written into the page "
+                             f"itself, which can't be removed. Download the blank form from MAX: "
+                             f"{spec.download_name}")
+        if not emptied:
+            return kind, data, 0
+        return kind, doc.tobytes(garbage=4, deflate=True), emptied
 
 
 # --------------------------------------------------------------------------- signature

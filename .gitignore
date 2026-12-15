@@ -3,3 +3,5 @@ __pycache__/
 # personal data of earlier versions (the app now keeps it outside its folder, and moves these there)
 data/
 output/
+# PDFs: the MPI's forms, which everyone downloads from MAX, and anyone's filled-in forms
+*.pdf

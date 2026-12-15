@@ -15,6 +15,7 @@ async function api(method, url, body, raw = false) {
   const r = await fetch(url, opts);
   if (raw) { if (!r.ok) throw new Error(await errText(r)); return r; }
   const data = await r.json().catch(() => ({}));
+  if (r.status === 409 && data.setup && location.hash !== "#/setup") location.hash = "#/setup";
   if (!r.ok) throw new Error(data.error || `${r.status} ${r.statusText}`);
   return data;
 }
@@ -42,6 +43,7 @@ const fmtDate = iso => (iso ? `${iso.slice(8, 10)}-${iso.slice(5, 7)}-${iso.slic
 /* ======================================================================= views */
 
 function showView(name) {
+  $("#setup").hidden = name !== "setup";
   $("#home").hidden = name !== "home";
   $("#editor").hidden = name !== "editor";
   $("#steps").hidden = name !== "editor";
@@ -51,12 +53,62 @@ function showView(name) {
 
 async function route() {
   await queueDraft.flush();
+  if (location.hash === "#/setup") return showSetup();
   const m = location.hash.match(/^#\/m\/([\w-]+)\/(request|claim)$/);
   if (m) await openEditor(m[1], m[2]);
   else await showHome();
 }
 window.addEventListener("hashchange", route);
 $("#backBtn").addEventListener("click", () => (location.hash = "#/"));
+
+/* ======================================================================= setup: the blank forms */
+
+const FORM_ROLE = { request: "Before the trip", claim: "After the trip" };
+
+async function showSetup() {
+  S = null;
+  showView("setup");
+  $("#setupMsg").innerHTML = "";
+  try { renderSetup(await api("GET", "/api/setup")); }
+  catch (e) { toast(e.message, true, 10000); }
+}
+
+function renderSetup(state) {
+  const ul = $("#setupForms");
+  ul.innerHTML = "";
+  for (const f of state.forms) {
+    const li = document.createElement("li");
+    li.className = f.ok ? "ok" : "todo";
+    li.append(`${FORM_ROLE[f.kind]}: ${f.title} `);
+    const file = document.createElement("span");
+    file.className = "file";
+    file.textContent = f.ok ? "— added" : `— ${f.file}`;
+    li.append(file);
+    ul.append(li);
+  }
+  $("#setupDone").hidden = !state.ready;
+}
+
+async function addForms(files) {
+  const fd = new FormData();
+  for (const f of files) fd.append("file", f);
+  const msgs = $("#setupMsg");
+  msgs.innerHTML = "";
+  try {
+    const state = await api("POST", "/api/setup", fd);
+    for (const r of state.results) {
+      const li = document.createElement("li");
+      li.className = r.ok ? "ok" : "warn";
+      li.textContent = r.ok ? r.message : `${r.name}: ${r.message}`;
+      msgs.append(li);
+    }
+    renderSetup(state);
+  } catch (e) { toast(e.message, true, 10000); }
+}
+
+$("#formInput").addEventListener("change", e => { addForms([...e.target.files]); e.target.value = ""; });
+wireDrop($("#formDrop"), addForms);
+$("#setupDone").addEventListener("click", () => (location.hash = "#/"));
 
 /* ======================================================================= list of trips */
 
@@ -564,7 +616,8 @@ function refreshChecklist() {
       ? ["ok", `${S.attachments.length} receipt${S.attachments.length > 1 ? "s" : ""} (${pages} page${pages > 1 ? "s" : ""}) appended after the form`]
       : ["warn", "No receipts added (step 2)"]);
   }
-  const place = (v[S.placeDateField] || "").split(",")[0].trim();
+  const pd = v[S.placeDateField] || "";
+  const place = pd.includes(",") ? pd.split(",")[0].trim() : "";  // "Leipzig, 15-12-2026", or just the date
   items.push(["ok", `Dated today: “${place ? place + ", " : ""}${new Date().toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).replaceAll(".", "-")}”`]);
   const ul = $("#checklist");
   ul.innerHTML = "";
@@ -617,4 +670,8 @@ function renderAll() {
   showLabel();
 }
 
-route();
+// the blank forms come first
+api("GET", "/api/setup")
+  .then(s => { if (!s.ready && location.hash !== "#/setup") history.replaceState(null, "", "#/setup"); })
+  .catch(() => {})
+  .finally(route);

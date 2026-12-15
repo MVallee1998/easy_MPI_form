@@ -33,6 +33,16 @@ not system-wide. Then it opens in your browser. Next time, just run `./run.sh` a
 press Ctrl+C in the terminal when you are done. About once a week, `./run.sh` also updates
 those libraries, for their security fixes.
 
+**The first time, add the two blank forms.** They belong to the MPI administration, so they
+don't come with the app. Download the two English forms from MAX, the MPI MiS intranet:
+
+- `2025-Dienstreiseantrag-englisch.pdf` (Application for Permission of a Business Trip)
+- `2024_Reisekostenabrechnung-englisch.pdf` (Reimbursement of Travel Expenses)
+
+and drop them on the page the app opens. A copy you have already filled in works too: the
+app empties it. It refuses another version of a form (see
+[When a form changes](#when-a-form-changes)), and a copy that was printed or flattened.
+
 To update the app, run `git pull` in the folder. Your trips and signature are kept: they
 are not in the app's folder (see [Privacy](#privacy)).
 
@@ -103,6 +113,7 @@ the list are skipped, so running it twice does no harm.
 | `signature.png` | your saved signature (remove it from the signature dialog) |
 | `profile.json` | name, address, department, cost center and place, filled in on new forms |
 | `missions/<id>/` | one folder per trip: its request (`request.json`), its reimbursement (`draft.json`, `receipts/`), and where their PDFs were saved |
+| `forms/` | the two blank forms you added |
 | `key` | the private key of the link |
 
 ## Options
@@ -111,21 +122,28 @@ the list are skipped, so running it twice does no harm.
 ./run.sh --port 9000                  # another port (default 8765)
 ./run.sh --no-browser                 # only print the link
 ./run.sh --data DIR --output DIR      # keep your data, or your PDFs, somewhere else
-./run.sh --request-template form.pdf  # another version of the request form
-./run.sh --template form.pdf          # another version of the reimbursement form
 ./run.sh --import FOLDER_OR_PDF...    # add earlier forms to the list (see above)
 ```
 
 ## When a form changes
 
 The app is made for the English forms `2025-Dienstreiseantrag-englisch.pdf` (request) and
-`2024_Reisekostenabrechnung-englisch.pdf` (reimbursement), both included. Their fields are
-read from the PDF, so a new version can be tried with `--request-template` or `--template`.
-But each form is also described at the top of `formpdf.py` (`REQUEST` and `CLAIM`), and
-that description must be checked against a new version: the signature position, the
-checkbox pairs that exclude each other, the fields kept in your profile, the date fields.
-So must `claim_from_request`, which says which request fields go where on the
-reimbursement.
+`2024_Reisekostenabrechnung-englisch.pdf` (reimbursement). It recognises a form by its
+heading, and its version by the names of its fields: if MAX has a new version of a form,
+the app refuses it until it is updated for it.
+
+Their fields are read from the PDF, but each form is also described at the top of
+`formpdf.py` (`REQUEST` and `CLAIM`), and that description must be checked against a new
+version: the signature position, the checkbox pairs that exclude each other, the fields
+kept in your profile, the date fields. So must `claim_from_request`, which says which
+request fields go where on the reimbursement. Then set the form's `download_name` and
+`fields_sha`, the fingerprint of its fields:
+
+```bash
+.venv/bin/python -c "import sys, formpdf; print(formpdf.fingerprint_of(sys.argv[1]))" new-form.pdf
+```
+
+Everyone is then asked for the new form when they start the updated app.
 
 ## Problems and ideas
 
@@ -134,5 +152,5 @@ The app is maintained by Mathieu Vallée. Please
 
 ## License
 
-The code is under the MIT license (see `LICENSE`). The two form PDFs belong to the MPI
-administration and are included only so the app works.
+The code is under the MIT license (see `LICENSE`). The forms it fills belong to the MPI
+administration and are not part of it: each user downloads them from MAX.

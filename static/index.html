@@ -21,6 +21,24 @@
 </header>
 
 <main>
+  <!-- SETUP: the two blank forms, which each person downloads from MAX once -->
+  <section id="setup" hidden>
+    <div class="card setup">
+      <h2>First, add the two blank forms</h2>
+      <p>The app fills in the MPI's own forms, which aren't part of it. Download the two English forms
+        from <b>MAX</b>, the MPI MiS intranet, and add them here. You only do this once.</p>
+      <ul class="checklist" id="setupForms"></ul>
+      <label class="drop" id="formDrop" tabindex="0">
+        <input type="file" id="formInput" accept="application/pdf,.pdf" multiple hidden>
+        <div class="drop-icon">＋</div>
+        <div><b>Add the forms</b> — click to choose, or drop both PDFs here</div>
+        <div class="muted">A copy you already filled in works too: only the empty form is kept.</div>
+      </label>
+      <ul class="checklist setup-msgs" id="setupMsg"></ul>
+      <div class="nav"><span></span><button class="primary" id="setupDone" hidden>Continue →</button></div>
+    </div>
+  </section>
+
   <!-- HOME: one row per trip, its request on the left and its reimbursement on the right -->
   <section id="home" hidden>
     <div class="missions" id="missions"></div>
